@@ -522,6 +522,15 @@ int HIDGetDataValue(hid_dev_handle_t udev, HIDData_t *hiddata, double *Value, ti
 	r = get_item_buffered(reportbuf, udev, hiddata, &hValue, age);
 	if (r<0) {
 		upsdebug_with_errno(1, "Can't retrieve Report %02x", hiddata->ReportID);
+		if (errno == EAGAIN) {
+			/* Transient EAGAIN on a single HID item numerically collides
+			 * with LIBUSB_ERROR_NO_MEM (-11) in hid_ups_walk()'s switch
+			 * (drivers/usbhid-ups.c), which wrongly forces a fatal
+			 * reconnect ("Can't initialize data from HID UPS") instead
+			 * of skipping just this one unavailable item. Treat it as
+			 * a soft, skippable miss instead. */
+			return 0;
+		}
 		return -errno;
 	}
 

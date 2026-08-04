@@ -1,8 +1,9 @@
-#ifndef NUT_WINCOMPAT_H
-#define NUT_WINCOMPAT_H 1
-
 /*
-   Copyright (C) 2001 Andrew Delpha (delpha@computer.org)
+   Copyright (C)
+	2001	Andrew Delpha (delpha@computer.org)
+	2010 - 2013	Frederic Bohe <fredericbohe@eaton.com>
+	2012	Arnaud Quette <arnaud.quette@free.fr>
+	2022 - 2026	Jim Klimov <jimklimov+nut@gmail.com>
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -25,8 +26,25 @@
    with the NUT code.
 */
 
+#ifndef NUT_WINCOMPAT_H
+#define NUT_WINCOMPAT_H 1
+
 #include "common.h"
 #include <limits.h>
+#include "nut_stdint.h"
+
+/* Used in ifdef code blocks that were not yet implemented as part of
+ * the NUT for Windows upstreaming as a first-class citizen code base.
+ * For more details, see:
+ *   https://github.com/networkupstools/nut/wiki/NUT-for-Windows
+ *   https://github.com/orgs/networkupstools/projects/2/views/1
+ *   https://github.com/networkupstools/nut/issues?q=+label%3AWindows-not-on-par-with-POSIX+sort%3Aupdated-desc+
+ */
+#define NUT_WIN32_INCOMPLETE_DETAILED(str)	upsdebugx(1, "%s:%" PRIiMAX "::%s() : this method was not fully ported for WIN32: %s", __FILE__, (intmax_t)__LINE__, __func__, NUT_STRARG(str))
+#define NUT_WIN32_INCOMPLETE()	upsdebugx(1, "%s:%" PRIiMAX "::%s() : this method was not fully ported for WIN32", __FILE__, (intmax_t)__LINE__, __func__)
+#define NUT_WIN32_INCOMPLETE_LOGWARN()	upslogx(LOG_WARNING, "WARNING: %s:%" PRIiMAX "::%s() : this method was not fully ported for WIN32", __FILE__, (intmax_t)__LINE__, __func__)
+/* These use-cases need to be revised, maybe hushed later: */
+#define NUT_WIN32_INCOMPLETE_MAYBE_NOT_APPLICABLE()	NUT_WIN32_INCOMPLETE_DETAILED("may be not applicable to the platform")
 
 /* This value is defined in the error.h file of the libusb-win32 sources
  * FIXME: Should only be relevant for builds WITH_LIBUSB_0_1 - #ifdef it so?
@@ -139,6 +157,7 @@ typedef struct pipe_conn_s {
 extern pipe_conn_t *pipe_connhead;
 extern OVERLAPPED pipe_connection_overlapped;
 void pipe_create(const char * pipe_name);
+void init_pipe_security(SECURITY_ATTRIBUTES *sa, SECURITY_DESCRIPTOR *sd);
 void pipe_connect();
 void pipe_disconnect(pipe_conn_t *conn);
 int pipe_ready(pipe_conn_t *conn);
@@ -177,6 +196,7 @@ int w32_serial_read (serial_handler_t * sh, void *ptr, size_t ulen, DWORD timeou
 int tcgetattr (serial_handler_t * sh, struct termios *t);
 int tcsetattr (serial_handler_t * sh, int action, const struct termios *t);
 int tcflush (serial_handler_t * sh, int queue);
+int tcdrain (serial_handler_t * sh);
 #define HAVE_CFSETISPEED
 void cfsetispeed(struct termios * t, speed_t speed);
 void cfsetospeed(struct termios * t, speed_t speed);
@@ -349,12 +369,5 @@ speed_t cfgetospeed(const struct termios *t);
 #define TIOCM_RNG	MS_RING_ON /*0x0040*/
 #define TIOCM_RI	TIOCM_RNG /* at least that's the definition in Linux */
 #define TIOCM_CD	MS_RLSD_ON /*0x0080*/
-
-#if !defined(PATH_MAX) && defined(MAX_PATH)
-/* PATH_MAX is the POSIX equivalent for Microsoft's MAX_PATH
- * both should be defined in (mingw) limits.h
- */
-# define PATH_MAX MAX_PATH
-#endif
 
 #endif /* NUT_WINCOMPAT_H */

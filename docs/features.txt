@@ -1,6 +1,11 @@
 Features
 ========
 
+//////////////////////////////////////////////////////////////////////////////
+// You can find a rendered variant of this document on the web at
+// https://networkupstools.org/features.html
+//////////////////////////////////////////////////////////////////////////////
+
 NUT provides many features, and is always improving.
 Thus this list may lag behind the current code.
 
@@ -161,7 +166,7 @@ Monitoring diagrams
 These are the most common situations for monitoring UPS hardware. Other ways
 are possible, but they are mostly variations of these four.
 
-NOTE: these examples show serial communications for simplicity, but USB or
+NOTE: These examples show serial communications for simplicity, but USB or
 SNMP or any other monitoring is also possible.
 
 "Simple" configuration

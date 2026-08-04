@@ -1,5 +1,6 @@
 /*
  *  Copyright (C) 2011-2016 - EATON
+ *  Copyright (C) 2020-2026 - Jim Klimov <jimklimov+nut@gmail.com> - support and modernization of codebase
  *
  *  This program is free software; you can redistribute it and/or modify
  *  it under the terms of the GNU General Public License as published by
@@ -25,7 +26,11 @@
 #include "common.h"
 #include "nut-scan.h"
 
-#ifdef WITH_USB
+/* externally visible to nutscan-init */
+int nutscan_unload_usb_library(void);
+
+#if (defined WITH_USB) && WITH_USB
+
 #include "upsclient.h"
 #include "nutscan-usb.h"
 #include <stdio.h>
@@ -35,17 +40,27 @@
 /* dynamic link library stuff */
 static lt_dlhandle dl_handle = NULL;
 static const char *dl_error = NULL;
-static int (*nut_usb_close)(libusb_device_handle *dev);
-static int (*nut_usb_get_string_simple)(libusb_device_handle *dev, int index,
-		char *buf, size_t buflen);
+static char *dl_saved_libname = NULL;
 
+static int (*nut_usb_close)(libusb_device_handle *dev);
+static int (*nut_usb_control_transfer)(
+	libusb_device_handle *dev,
+	uint8_t request_type, uint8_t bRequest, uint16_t wValue, uint16_t wIndex,
+	unsigned char *data, uint16_t wLength, unsigned int timeout);
+static int (*nut_usb_get_string_with_langid)(
+	libusb_device_handle *dev, int index, int langid,
+	char *buf, size_t buflen);
+/* Fallback implem if the above is not a library symbol */
+static int nut_usb_get_string_with_langid_control_transfer(
+	libusb_device_handle *dev, int index, int langid,
+	char *buf, size_t buflen);
 
 /* Compatibility layer between libusb 0.1 and 1.0 */
 #if WITH_LIBUSB_1_0
- #define USB_INIT_SYMBOL "libusb_init"
- #define USB_OPEN_SYMBOL "libusb_open"
- #define USB_CLOSE_SYMBOL "libusb_close"
- #define USB_STRERROR_SYMBOL "libusb_strerror"
+# define USB_INIT_SYMBOL "libusb_init"
+# define USB_OPEN_SYMBOL "libusb_open"
+# define USB_CLOSE_SYMBOL "libusb_close"
+# define USB_STRERROR_SYMBOL "libusb_strerror"
  static int (*nut_usb_open)(libusb_device *dev, libusb_device_handle **handle);
  static int (*nut_usb_init)(libusb_context **ctx);
  static void (*nut_usb_exit)(libusb_context *ctx);
@@ -55,13 +70,18 @@ static int (*nut_usb_get_string_simple)(libusb_device_handle *dev, int index,
  static uint8_t (*nut_usb_get_bus_number)(libusb_device *dev);
  static uint8_t (*nut_usb_get_device_address)(libusb_device *dev);
  static uint8_t (*nut_usb_get_port_number)(libusb_device *dev);
- static int (*nut_usb_get_device_descriptor)(libusb_device *dev,
+ static int (*nut_usb_get_device_descriptor)(
+	libusb_device *dev,
 	struct libusb_device_descriptor *desc);
+ static const struct libusb_version * (*nut_usb_get_version)(void);
+# define USB_DT_STRING	LIBUSB_DT_STRING
+# define USB_ENDPOINT_IN	LIBUSB_ENDPOINT_IN
+# define USB_REQ_GET_DESCRIPTOR	LIBUSB_REQUEST_GET_DESCRIPTOR
 #else /* => WITH_LIBUSB_0_1 */
- #define USB_INIT_SYMBOL "usb_init"
- #define USB_OPEN_SYMBOL "usb_open"
- #define USB_CLOSE_SYMBOL "usb_close"
- #define USB_STRERROR_SYMBOL "usb_strerror"
+# define USB_INIT_SYMBOL "usb_init"
+# define USB_OPEN_SYMBOL "usb_open"
+# define USB_CLOSE_SYMBOL "usb_close"
+# define USB_STRERROR_SYMBOL "usb_strerror"
  static libusb_device_handle * (*nut_usb_open)(struct usb_device *dev);
  static void (*nut_usb_init)(void);
  static int (*nut_usb_find_busses)(void);
@@ -74,78 +94,104 @@ static int (*nut_usb_get_string_simple)(libusb_device_handle *dev, int index,
  static char * (*nut_usb_strerror)(void);
 #endif /* WITH_LIBUSB_1_0 */
 
-/* return 0 on error; visible externally */
+/* Return 0 on success, -1 on error e.g. "was not loaded";
+ * other values may be possible if lt_dlclose() errors set them;
+ * visible externally */
+int nutscan_unload_library(int *avail, lt_dlhandle *pdl_handle, char **libpath);
+int nutscan_unload_usb_library(void)
+{
+	return nutscan_unload_library(&nutscan_avail_usb, &dl_handle, &dl_saved_libname);
+}
+
+/* Return 0 on error; visible externally */
 int nutscan_load_usb_library(const char *libname_path);
 int nutscan_load_usb_library(const char *libname_path)
 {
+	char	*symbol = NULL;
+
 	if (dl_handle != NULL) {
-			/* if previous init failed */
-			if (dl_handle == (void *)1) {
-					return 0;
-			}
-			/* init has already been done */
-			return 1;
+		/* if previous init failed */
+		if (dl_handle == (lt_dlhandle)1) {
+			return 0;
+		}
+		/* init has already been done */
+		return 1;
 	}
 
 	if (libname_path == NULL) {
-		fprintf(stderr, "USB library not found. USB search disabled.\n");
+		upsdebugx(0, "USB library not found. USB search disabled.");
 		return 0;
 	}
 
 	if (lt_dlinit() != 0) {
-		fprintf(stderr, "Error initializing lt_init\n");
+		upsdebugx(0, "%s: Error initializing lt_dlinit", __func__);
 		return 0;
 	}
 
 	dl_handle = lt_dlopen(libname_path);
 	if (!dl_handle) {
-			dl_error = lt_dlerror();
-			goto err;
-	}
-	lt_dlerror();      /* Clear any existing error */
-
-	*(void **) (&nut_usb_init) = lt_dlsym(dl_handle, USB_INIT_SYMBOL);
-	if ((dl_error = lt_dlerror()) != NULL) {
-			goto err;
+		dl_error = lt_dlerror();
+		goto err;
 	}
 
-	*(void **) (&nut_usb_open) = lt_dlsym(dl_handle, USB_OPEN_SYMBOL);
+	upsdebugx(2, "%s: lt_dlopen() succeeded, searching for needed methods", __func__);
+
+	/* Clear any existing error */
+	lt_dlerror();
+
+	*(void **) (&nut_usb_init) = lt_dlsym(dl_handle,
+		symbol = USB_INIT_SYMBOL);
 	if ((dl_error = lt_dlerror()) != NULL) {
-			goto err;
+		goto err;
 	}
 
-	*(void **) (&nut_usb_close) = lt_dlsym(dl_handle, USB_CLOSE_SYMBOL);
+	*(void **) (&nut_usb_open) = lt_dlsym(dl_handle,
+		symbol = USB_OPEN_SYMBOL);
 	if ((dl_error = lt_dlerror()) != NULL) {
-			goto err;
+		goto err;
 	}
 
-	*(void **) (&nut_usb_strerror) = lt_dlsym(dl_handle, USB_STRERROR_SYMBOL);
+	*(void **) (&nut_usb_close) = lt_dlsym(dl_handle,
+		symbol = USB_CLOSE_SYMBOL);
 	if ((dl_error = lt_dlerror()) != NULL) {
-			goto err;
+		goto err;
+	}
+
+	*(void **) (&nut_usb_strerror) = lt_dlsym(dl_handle,
+		symbol = USB_STRERROR_SYMBOL);
+	if ((dl_error = lt_dlerror()) != NULL) {
+		goto err;
 	}
 
 #if WITH_LIBUSB_1_0
-	*(void **) (&nut_usb_exit) = lt_dlsym(dl_handle, "libusb_exit");
+	*(void **) (&nut_usb_exit) = lt_dlsym(dl_handle,
+		symbol = "libusb_exit");
 	if ((dl_error = lt_dlerror()) != NULL) {
-			goto err;
+		goto err;
+	}
+
+	*(void **) (&nut_usb_get_version) = lt_dlsym(dl_handle,
+		symbol = "libusb_get_version");
+	if ((dl_error = lt_dlerror()) != NULL) {
+		goto err;
 	}
 
 	*(void **) (&nut_usb_get_device_list) = lt_dlsym(dl_handle,
-					"libusb_get_device_list");
+		symbol = "libusb_get_device_list");
 	if ((dl_error = lt_dlerror()) != NULL) {
-			goto err;
+		goto err;
 	}
 
 	*(void **) (&nut_usb_free_device_list) = lt_dlsym(dl_handle,
-					"libusb_free_device_list");
+		symbol = "libusb_free_device_list");
 	if ((dl_error = lt_dlerror()) != NULL) {
-			goto err;
+		goto err;
 	}
 
 	*(void **) (&nut_usb_get_bus_number) = lt_dlsym(dl_handle,
-					"libusb_get_bus_number");
+		symbol = "libusb_get_bus_number");
 	if ((dl_error = lt_dlerror()) != NULL) {
-			goto err;
+		goto err;
 	}
 
 	/* Note: per https://nxmnpg.lemoda.net/3/libusb_get_device_address there
@@ -153,9 +199,9 @@ int nutscan_load_usb_library(const char *libname_path)
 	 * not for too long (libusb-1.0.12...1.0.16) and now it is deprecated.
 	 */
 	*(void **) (&nut_usb_get_device_address) = lt_dlsym(dl_handle,
-					"libusb_get_device_address");
+		symbol = "libusb_get_device_address");
 	if ((dl_error = lt_dlerror()) != NULL) {
-			goto err;
+		goto err;
 	}
 
 	/* This method may be absent in some libusb versions, and we should
@@ -163,74 +209,110 @@ int nutscan_load_usb_library(const char *libname_path)
 	 *   #if (defined WITH_USB_BUSPORT) && (WITH_USB_BUSPORT)
 	 */
 	*(void **) (&nut_usb_get_port_number) = lt_dlsym(dl_handle,
-					"libusb_get_port_number");
+		symbol = "libusb_get_port_number");
 	if ((dl_error = lt_dlerror()) != NULL) {
-			fprintf(stderr,
-				"While loading USB library (%s), failed to find libusb_get_port_number() : %s. "
-				"The \"busport\" USB matching option will be disabled.\n",
-				libname_path, dl_error);
-			nut_usb_get_port_number = NULL;
+		upsdebugx(0, "WARNING: %s: "
+			"While loading USB library (%s), failed to find libusb_get_port_number() : %s. "
+			"The \"busport\" USB matching option will be disabled.",
+			__func__, libname_path, dl_error);
+		nut_usb_get_port_number = NULL;
 	}
 
 	*(void **) (&nut_usb_get_device_descriptor) = lt_dlsym(dl_handle,
-					"libusb_get_device_descriptor");
+		symbol = "libusb_get_device_descriptor");
 	if ((dl_error = lt_dlerror()) != NULL) {
-			goto err;
+		goto err;
 	}
 
-	*(void **) (&nut_usb_get_string_simple) = lt_dlsym(dl_handle,
-					"libusb_get_string_descriptor_ascii");
+	*(void **) (&nut_usb_control_transfer) = lt_dlsym(dl_handle,
+		symbol = "libusb_control_transfer");
 	if ((dl_error = lt_dlerror()) != NULL) {
-			goto err;
+		goto err;
+	}
+
+	*(void **) (&nut_usb_get_string_with_langid) = lt_dlsym(dl_handle,
+		symbol = "libusb_get_string_descriptor");
+	if ((dl_error = lt_dlerror()) != NULL) {
+		/* This one may be only defined in a header as an inline method;
+		 * then we are adapting it via nut_usb_control_transfer().
+		 */
+		nut_usb_get_string_with_langid = NULL;
 	}
 #else /* for libusb 0.1 */
 	*(void **) (&nut_usb_find_busses) = lt_dlsym(dl_handle,
-					"usb_find_busses");
+		symbol = "usb_find_busses");
 	if ((dl_error = lt_dlerror()) != NULL) {
-			goto err;
+		goto err;
 	}
 
 # ifndef WIN32
 	*(void **) (&nut_usb_busses) = lt_dlsym(dl_handle,
-					"usb_busses");
+		symbol = "usb_busses");
 	if ((dl_error = lt_dlerror()) != NULL) {
-			goto err;
+		goto err;
 	}
 # else
 	*(void **) (&nut_usb_get_busses) = lt_dlsym(dl_handle,
-					"usb_get_busses");
+		symbol = "usb_get_busses");
 	if ((dl_error = lt_dlerror()) != NULL) {
-			goto err;
+		goto err;
 	}
 # endif	/* WIN32 */
 
 	*(void **)(&nut_usb_find_devices) = lt_dlsym(dl_handle,
-					"usb_find_devices");
+		symbol = "usb_find_devices");
 	if ((dl_error = lt_dlerror()) != NULL) {
-			goto err;
+		goto err;
 	}
 
-	*(void **) (&nut_usb_get_string_simple) = lt_dlsym(dl_handle,
-					"usb_get_string_simple");
+	*(void **) (&nut_usb_control_transfer) = lt_dlsym(dl_handle,
+		symbol = "usb_control_msg");
 	if ((dl_error = lt_dlerror()) != NULL) {
-			goto err;
+		goto err;
 	}
-#endif /* WITH_LIBUSB_1_0 */
+
+	*(void **) (&nut_usb_get_string_with_langid) = lt_dlsym(dl_handle,
+		symbol = "usb_get_string");
+	if ((dl_error = lt_dlerror()) != NULL) {
+		/* See comment above */
+		nut_usb_get_string_with_langid = NULL;
+	}
+#endif /* not WITH_LIBUSB_1_0 => for libusb 0.1 */
+
+	if (nut_usb_get_string_with_langid == NULL) {
+		nut_usb_get_string_with_langid = nut_usb_get_string_with_langid_control_transfer;
+	}
+
+	/* Passed final lt_dlsym() */
+	symbol = NULL;
+
+	if (dl_saved_libname)
+		free(dl_saved_libname);
+	dl_saved_libname = xstrdup(libname_path);
 
 	return 1;
 
 err:
-	fprintf(stderr,
-		"Cannot load USB library (%s) : %s. USB search disabled.\n",
-		libname_path, dl_error);
-	dl_handle = (void *)1;
+	upsdebugx(0,
+		"Cannot load USB library (%s) : %s%s%s%s. USB search disabled.",
+		libname_path, dl_error,
+		symbol ? " Error happened during search for symbol '" : "",
+		symbol ? symbol : "",
+		symbol ? "'" : ""
+		);
+	dl_handle = (lt_dlhandle)1;
 	lt_dlexit();
+	if (dl_saved_libname) {
+		free(dl_saved_libname);
+		dl_saved_libname = NULL;
+	}
 	return 0;
 }
 /* end of dynamic link library stuff */
 
-static char* is_usb_device_supported(usb_device_id_t *usb_device_id_list,
-					int dev_VendorID, int dev_ProductID)
+static char* is_usb_device_supported(
+	usb_device_id_t *usb_device_id_list,
+	int dev_VendorID, int dev_ProductID, char **alt)
 {
 	usb_device_id_t *usbdev;
 
@@ -238,6 +320,8 @@ static char* is_usb_device_supported(usb_device_id_t *usb_device_id_list,
 		if ((usbdev->vendorID == dev_VendorID)
 		 && (usbdev->productID == dev_ProductID)
 		) {
+			if (alt)
+				*alt = usbdev->alt_driver_names;
 			return usbdev->driver_name;
 		}
 	}
@@ -245,8 +329,109 @@ static char* is_usb_device_supported(usb_device_id_t *usb_device_id_list,
 	return NULL;
 }
 
+/* This one may be only defined in a header as an inline method;
+ * then we are adapting it via nut_usb_control_transfer() per
+ * https://github.com/libusb/libusb-compat-0.1/blob/eaed7b8f11badaf07a91e07538f6e8842f59eaab/libusb/libusb-dload.h#L165-L171
+ */
+static int nut_usb_get_string_with_langid_control_transfer(
+	libusb_device_handle *dev, int index, int langid,
+	char *buf, size_t buflen)
+{
+	return (*nut_usb_control_transfer)(
+		dev, USB_ENDPOINT_IN, USB_REQ_GET_DESCRIPTOR,
+		(USB_DT_STRING << 8) + index, langid,
+		(unsigned char *)buf, buflen, 1000);
+}
+
+/* Replicated from usb-common.c with consideration for nut-scanner's
+ * use of method pointers instead of direct linking. API neutral,
+ * handles retries. Retries were originally introduced for "Tripp Lite"
+ * devices, see https://github.com/networkupstools/nut/issues/414
+ */
+#define MAX_STRING_DESC_TRIES 3
+
+static int nut_usb_get_string_descriptor(
+	libusb_device_handle *udev,
+	int StringIdx,
+	int langid,
+	char *buf,
+	size_t buflen)
+{
+	int ret = -1;
+	int tries = MAX_STRING_DESC_TRIES;
+
+	while (tries--) {
+		ret = (*nut_usb_get_string_with_langid)(
+			udev, StringIdx,
+			langid, buf, buflen);
+		if (ret >= 0) {
+			break;
+		} else if (tries) {
+			upsdebugx(1, "%s: string descriptor %d request failed, retrying...", __func__, StringIdx);
+			usleep(50000);	/* 50 ms, might help in some cases */
+		}
+	}
+	return ret;
+}
+
+/* Replicated from usb-common.c with consideration for nut-scanner's
+ * use of method pointers instead of direct linking. API neutral,
+ * assumes en_US if langid descriptor is broken */
+static int nut_usb_get_string(
+	libusb_device_handle *udev,
+	int StringIdx,
+	char *buf,
+	size_t buflen)
+{
+	int ret;
+	char buffer[255];
+	int langid;
+	int len;
+	int i;
+
+	if (!udev || StringIdx < 1 || StringIdx > 255) {
+		return -1;
+	}
+
+	/* request langid descriptor */
+	ret = nut_usb_get_string_descriptor(udev, 0, 0, buffer, 4);
+	if (ret < 0)
+		return ret;
+
+	if (ret == 4 && buffer[0] >= 4 && buffer[1] == USB_DT_STRING) {
+		langid = buffer[2] | (buffer[3] << 8);
+	} else {
+		upsdebugx(1, "%s: Broken language identifier, assuming en_US", __func__);
+		langid = 0x0409;
+	}
+
+	/* retrieve string in preferred language */
+	ret = nut_usb_get_string_descriptor(udev, StringIdx, langid, buffer, sizeof(buffer));
+	if (ret < 0) {
+#ifdef WIN32
+		/* FIXME NUT_WIN32_INCOMPLETE? : only for libusb0 ? */
+		errno = -ret;
+#endif	/* WIN32 */
+		return ret;
+	}
+
+	/* translate simple UTF-16LE to 8-bit */
+	len = ret < (int)buflen ? ret : (int)buflen;
+	len = len / 2 - 1;	/* 16-bit characters, without header */
+	len = len < (int)buflen - 1 ? len : (int)buflen - 1;	/* reserve for null terminator */
+	for (i = 0; i < len; i++) {
+		if (buffer[2 + i * 2 + 1] == 0)
+			buf[i] = buffer[2 + i * 2];
+		else
+			buf[i] = '?';	/* not decoded */
+	}
+	buf[i] = '\0';
+
+	return len;
+}
+
 /* return NULL if error */
-nutscan_device_t * nutscan_scan_usb(void)
+nutscan_device_t * nutscan_scan_usb(nutscan_usb_t * scanopts)
 {
 	int ret;
 	char string[256];
@@ -256,6 +441,7 @@ nutscan_device_t * nutscan_scan_usb(void)
 	 * (drivers/usb-common.h).
 	 */
 	char *driver_name = NULL;
+	char *alt_driver_names = NULL;
 	char *serialnumber = NULL;
 	char *device_name = NULL;
 	char *vendor_name = NULL;
@@ -277,8 +463,12 @@ nutscan_device_t * nutscan_scan_usb(void)
 	 * In libusb0 API: "device filename"
 	 */
 	char *device_port = NULL;
+
 	/* bcdDevice: aka "Device release number" - note we currently do not match by it */
 	uint16_t bcdDevice = 0;
+
+	nutscan_usb_t	default_scanopts;
+
 #if WITH_LIBUSB_1_0
 	libusb_device *dev;
 	libusb_device **devlist;
@@ -305,12 +495,34 @@ nutscan_device_t * nutscan_scan_usb(void)
 		return NULL;
 	}
 
+	if (!scanopts) {
+		default_scanopts.report_bus = 1;
+		default_scanopts.report_busport = 1;
+		/* AQU note: disabled by default, since it may lead to instabilities
+		 * and give more issues than solutions! */
+		default_scanopts.report_device = 0;
+		/* Generally not useful at the moment, and coded to be commented away
+		 * in formats that support it (e.g. ups.conf) or absent in others. */
+		default_scanopts.report_bcdDevice = 0;
+		scanopts = &default_scanopts;
+	}
+
 	/* libusb base init */
 	/* Initialize Libusb */
 #if WITH_LIBUSB_1_0
 	if ((*nut_usb_init)(NULL) < 0) {
-		(*nut_usb_exit)(NULL);
-		fatal_with_errno(EXIT_FAILURE, "Failed to init libusb 1.0");
+		/* Per https://github.com/libusb/libusb/issues/511 fixed since
+		 * 1.0.24 by https://github.com/libusb/libusb/commit/a5624b22267ec0e146825d3fe94d9e4b2f5ae503
+		 * libusb_exit() should not be called unless libusb_init()
+		 * succeeded for same context.
+		 */
+		const struct libusb_version	*ver = (*nut_usb_get_version)();
+
+		if (ver && (ver->major > 1 || (ver->major == 1 && ver->minor >= 24)))
+			(*nut_usb_exit)(NULL);
+		upsdebug_with_errno(0, "Failed to init libusb 1.0");
+		/* nutscan_avail_usb = 0; */
+		return NULL;
 	}
 #else  /* => WITH_LIBUSB_0_1 */
 	(*nut_usb_init)();
@@ -322,7 +534,9 @@ nutscan_device_t * nutscan_scan_usb(void)
 	devcount = (*nut_usb_get_device_list)(NULL, &devlist);
 	if (devcount <= 0) {
 		(*nut_usb_exit)(NULL);
-		fatal_with_errno(EXIT_FAILURE, "No USB device found");
+		upsdebug_with_errno(0, "No USB device found");
+		/* nutscan_avail_usb = 0; */
+		return NULL;
 	}
 
 	for (i = 0; i < devcount; i++) {
@@ -342,7 +556,9 @@ nutscan_device_t * nutscan_scan_usb(void)
 		if (busname == NULL) {
 			(*nut_usb_free_device_list)(devlist, 1);
 			(*nut_usb_exit)(NULL);
-			fatal_with_errno(EXIT_FAILURE, "Out of memory");
+			upsdebug_with_errno(0, "%s: Out of memory", __func__);
+			/* nutscan_avail_usb = 0; */
+			return NULL;
 		}
 		snprintf(busname, 4, "%03d", bus_num);
 
@@ -350,7 +566,9 @@ nutscan_device_t * nutscan_scan_usb(void)
 		if (device_port == NULL) {
 			(*nut_usb_free_device_list)(devlist, 1);
 			(*nut_usb_exit)(NULL);
-			fatal_with_errno(EXIT_FAILURE, "Out of memory");
+			upsdebug_with_errno(0, "%s: Out of memory", __func__);
+			/* nutscan_avail_usb = 0; */
+			return NULL;
 		} else {
 			uint8_t device_addr = (*nut_usb_get_device_address)(dev);
 			if (device_addr > 0) {
@@ -365,7 +583,9 @@ nutscan_device_t * nutscan_scan_usb(void)
 			if (bus_port == NULL) {
 				(*nut_usb_free_device_list)(devlist, 1);
 				(*nut_usb_exit)(NULL);
-				fatal_with_errno(EXIT_FAILURE, "Out of memory");
+				upsdebug_with_errno(0, "%s: Out of memory", __func__);
+				/* nutscan_avail_usb = 0; */
+				return NULL;
 			} else {
 				uint8_t port_num = (*nut_usb_get_port_number)(dev);
 				if (port_num > 0) {
@@ -397,16 +617,19 @@ nutscan_device_t * nutscan_scan_usb(void)
 #endif
 			if ((driver_name =
 				is_usb_device_supported(usb_device_table,
-					VendorID, ProductID)) != NULL) {
+					VendorID, ProductID, &alt_driver_names)) != NULL) {
 
 				/* open the device */
 #if WITH_LIBUSB_1_0
 				ret = (*nut_usb_open)(dev, &udev);
 				if (!udev || ret != LIBUSB_SUCCESS) {
-					fprintf(stderr, "Failed to open device "
-						"bus '%s' device/port '%s' bus/port '%s', skipping: %s\n",
-						busname, device_port, bus_port,
-						(*nut_usb_strerror)(ret));
+					upsdebugx(0, "WARNING: %s: "
+						"Failed to open device "
+						"bus '%s' device/port '%s' "
+						"bus/port '%s', skipping: %s",
+						__func__, busname,
+						device_port, bus_port,
+						(*nut_usb_strerror)((enum libusb_error)ret));
 
 					/* Note: closing is not applicable
 					 * it seems, and can even segfault
@@ -427,9 +650,10 @@ nutscan_device_t * nutscan_scan_usb(void)
 				udev = (*nut_usb_open)(dev);
 				if (!udev) {
 					/* TOTHINK: any errno or similar to test? */
-					fprintf(stderr, "Failed to open device "
-						"bus '%s' device/port '%s', skipping: %s\n",
-						busname, device_port,
+					upsdebugx(0, "WARNING: %s: "
+						"Failed to open device "
+						"bus '%s' device/port '%s', skipping: %s",
+						__func__, busname, device_port,
 						(*nut_usb_strerror)());
 					continue;
 				}
@@ -437,7 +661,7 @@ nutscan_device_t * nutscan_scan_usb(void)
 
 				/* get serial number */
 				if (iSerialNumber) {
-					ret = (*nut_usb_get_string_simple)(udev,
+					ret = nut_usb_get_string(udev,
 						iSerialNumber, string, sizeof(string));
 					if (ret > 0) {
 						serialnumber = strdup(str_rtrim(string, ' '));
@@ -453,14 +677,16 @@ nutscan_device_t * nutscan_scan_usb(void)
 							(*nut_usb_free_device_list)(devlist, 1);
 							(*nut_usb_exit)(NULL);
 #endif	/* WITH_LIBUSB_1_0 */
-							fatal_with_errno(EXIT_FAILURE, "Out of memory");
+							upsdebug_with_errno(0, "%s: Out of memory", __func__);
+							/* nutscan_avail_usb = 0; */
+							return NULL;
 						}
 					}
 				}
 
 				/* get product name */
 				if (iProduct) {
-					ret = (*nut_usb_get_string_simple)(udev,
+					ret = nut_usb_get_string(udev,
 						iProduct, string, sizeof(string));
 					if (ret > 0) {
 						device_name = strdup(str_rtrim(string, ' '));
@@ -477,14 +703,16 @@ nutscan_device_t * nutscan_scan_usb(void)
 							(*nut_usb_free_device_list)(devlist, 1);
 							(*nut_usb_exit)(NULL);
 #endif	/* WITH_LIBUSB_1_0 */
-							fatal_with_errno(EXIT_FAILURE, "Out of memory");
+							upsdebug_with_errno(0, "%s: Out of memory", __func__);
+							/* nutscan_avail_usb = 0; */
+							return NULL;
 						}
 					}
 				}
 
 				/* get vendor name */
 				if (iManufacturer) {
-					ret = (*nut_usb_get_string_simple)(udev,
+					ret = nut_usb_get_string(udev,
 						iManufacturer, string, sizeof(string));
 					if (ret > 0) {
 						vendor_name = strdup(str_rtrim(string, ' '));
@@ -502,15 +730,16 @@ nutscan_device_t * nutscan_scan_usb(void)
 							(*nut_usb_free_device_list)(devlist, 1);
 							(*nut_usb_exit)(NULL);
 #endif	/* WITH_LIBUSB_1_0 */
-							fatal_with_errno(EXIT_FAILURE, "Out of memory");
+							upsdebug_with_errno(0, "%s: Out of memory", __func__);
+							/* nutscan_avail_usb = 0; */
+							return NULL;
 						}
 					}
 				}
 
 				nut_dev = nutscan_new_device();
 				if (nut_dev == NULL) {
-					fprintf(stderr,
-						"Memory allocation error\n");
+					upsdebugx(0, "%s: Memory allocation error", __func__);
 					nutscan_free_device(current_nut_dev);
 					free(serialnumber);
 					free(device_name);
@@ -533,65 +762,126 @@ nutscan_device_t * nutscan_scan_usb(void)
 				if (driver_name) {
 					nut_dev->driver = strdup(driver_name);
 				}
+				if (alt_driver_names) {
+					nut_dev->alt_driver_names = strdup(alt_driver_names);
+				}
 				nut_dev->port = strdup("auto");
 
-				sprintf(string, "%04X", VendorID);
-				nutscan_add_option_to_device(nut_dev,
-					"vendorid",
-					string);
-
-				sprintf(string, "%04X", ProductID);
-				nutscan_add_option_to_device(nut_dev,
-					"productid",
-					string);
-
-				if (device_name) {
+				/* FIXME: https://github.com/networkupstools/nut/pull/1763
+				 * and linked issues: some drivers do not use
+				 * the common nut_usb_addvars() method, and
+				 * do not otherwise support these options:
+				 */
+				if (strncmp(driver_name, "bcmxcp_usb", 10)
+				 && strncmp(driver_name, "nutdrv_atcl_usb", 15)
+				) {
+					snprintf(string, sizeof(string), "%04X", VendorID);
 					nutscan_add_option_to_device(nut_dev,
-						"product",
-						device_name);
-					free(device_name);
-					device_name = NULL;
-				}
+						"vendorid",
+						string);
 
-				if (serialnumber) {
+					snprintf(string, sizeof(string), "%04X", ProductID);
 					nutscan_add_option_to_device(nut_dev,
-						"serial",
-						serialnumber);
-					free(serialnumber);
-					serialnumber = NULL;
+						"productid",
+						string);
+
+					if (device_name) {
+						nutscan_add_option_to_device(nut_dev,
+							"product",
+							device_name);
+						free(device_name);
+						device_name = NULL;
+					}
+
+					if (serialnumber) {
+						nutscan_add_option_to_device(nut_dev,
+							"serial",
+							serialnumber);
+						free(serialnumber);
+						serialnumber = NULL;
+					}
+				} else {
+					snprintf(string, sizeof(string), "%04X", VendorID);
+					nutscan_add_commented_option_to_device(nut_dev,
+						"vendorid",
+						string,
+						"");
+
+					snprintf(string, sizeof(string), "%04X", ProductID);
+					nutscan_add_commented_option_to_device(nut_dev,
+						"productid",
+						string,
+						"");
+
+					if (device_name) {
+						nutscan_add_commented_option_to_device(nut_dev,
+							"product",
+							device_name,
+							"");
+						free(device_name);
+						device_name = NULL;
+					}
+
+					if (serialnumber) {
+						nutscan_add_commented_option_to_device(nut_dev,
+							"serial",
+							serialnumber,
+							"");
+						free(serialnumber);
+						serialnumber = NULL;
+					}
 				}
 
 				if (vendor_name) {
-					nutscan_add_option_to_device(nut_dev,
-						"vendor",
-						vendor_name);
+					/* NOTE: nutdrv_atcl_usb recognizes
+					 * "vendor" but not other opts */
+					if (strncmp(driver_name, "bcmxcp_usb", 10)
+					) {
+						nutscan_add_option_to_device(nut_dev,
+							"vendor",
+							vendor_name);
+					} else {
+						nutscan_add_commented_option_to_device(nut_dev,
+							"vendor",
+							vendor_name,
+							"");
+					}
 					free(vendor_name);
 					vendor_name = NULL;
 				}
 
-				nutscan_add_option_to_device(nut_dev,
+				nutscan_add_commented_option_to_device(nut_dev,
 					"bus",
-					busname);
+					busname,
+					scanopts->report_bus ? NULL : "");
 
-				nutscan_add_option_to_device(nut_dev,
+				nutscan_add_commented_option_to_device(nut_dev,
 					"device",
-					device_port);
+					device_port,
+					scanopts->report_device ? NULL : "");
 
 #if WITH_LIBUSB_1_0
 				if (bus_port) {
-					nutscan_add_option_to_device(nut_dev,
+					nutscan_add_commented_option_to_device(nut_dev,
 						"busport",
-						bus_port);
+						bus_port,
+						scanopts->report_busport ? NULL : "");
 					free(bus_port);
 					bus_port = NULL;
 				}
 #endif	/* WITH_LIBUSB_1_0 */
 
-				/* Not currently matched by drivers, hence commented for now: */
-				sprintf(string, "%04X", bcdDevice);
-				nutscan_add_option_to_device(nut_dev,
-					"###NOTMATCHED-YET###bcdDevice",
-					string);
+				/* FIXME: Detect and suggest HID index, interface number, etc. */
+
+				if (scanopts->report_bcdDevice) {
+					/* Not currently matched by drivers, hence commented
+					 * for now even if requested via scanopts */
+					snprintf(string, sizeof(string), "%04X", bcdDevice);
+					nutscan_add_commented_option_to_device(nut_dev,
+						"bcdDevice",
+						string,
+						"NOTMATCHED-YET");
+				}
 
 				current_nut_dev = nutscan_add_device_to_device(
 					current_nut_dev,
@@ -623,9 +913,16 @@ nutscan_device_t * nutscan_scan_usb(void)
 #else /* not WITH_USB */
 
 /* stub function */
-nutscan_device_t * nutscan_scan_usb(void)
+nutscan_device_t * nutscan_scan_usb(nutscan_usb_t * scanopts)
 {
+	NUT_UNUSED_VARIABLE(scanopts);
+
 	return NULL;
 }
 
+
+int nutscan_unload_usb_library(void)
+{
+	return 0;
+}
 #endif /* WITH_USB */

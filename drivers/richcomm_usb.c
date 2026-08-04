@@ -30,7 +30,7 @@
 
 /* driver version */
 #define DRIVER_NAME	"Richcomm dry-contact to USB driver"
-#define DRIVER_VERSION	"0.12"
+#define DRIVER_VERSION	"0.20"
 
 /* driver description structure */
 upsdrv_info_t upsdrv_info = {
@@ -54,9 +54,12 @@ upsdrv_info_t upsdrv_info = {
 #define USB_ERR_LIMIT	10	/* start limiting after 10 in a row */
 #define USB_ERR_RATE	10	/* then only print every 10th error */
 
+/* Lakeview Research */
+#define LAKEVIEW_VENDORID	0x0925
+
 static usb_device_id_t richcomm_usb_id[] = {
 	/* Sweex 1000VA */
-	{ USB_DEVICE(0x0925, 0x1234),  NULL },
+	{ USB_DEVICE(LAKEVIEW_VENDORID, 0x1234),  NULL },
 
 	/* Terminating entry */
 	{ 0, 0, NULL }
@@ -64,7 +67,15 @@ static usb_device_id_t richcomm_usb_id[] = {
 
 static usb_dev_handle	*udev = NULL;
 static USBDevice_t	usbdevice;
+static USBDeviceMatcher_t *reopen_matcher = NULL;
+static USBDeviceMatcher_t *regex_matcher = NULL;
 static unsigned int	comm_failures = 0;
+#if WITH_LIBUSB_1_0
+static int		libusb_inited = 0;
+#endif
+
+/* Forward decls */
+static int instcmd(const char *cmdname, const char *extra);
 
 static int device_match_func(USBDevice_t *device, void *privdata)
 {
@@ -174,6 +185,7 @@ static int query_ups(char *reply)
 
 static void usb_comm_fail(const char *fmt, ...)
 {
+	/* FIXME [#3541]: Clean up driver custom tracking and MAX tolerance */
 	int	ret;
 	char	why[SMALLBUF];
 	va_list	ap;
@@ -210,6 +222,10 @@ static void usb_comm_fail(const char *fmt, ...)
 #ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_SECURITY
 #pragma GCC diagnostic ignored "-Wformat-security"
 #endif
+	/* Note: Not converting to hardened NUT methods with dynamic
+	 * format string checking, this one is used locally with
+	 * fixed strings (and args) */
+	/* FIXME: Actually, only fixed strings, no formatting here. */
 	ret = vsnprintf(why, sizeof(why), fmt, ap);
 #ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
 #pragma GCC diagnostic pop
@@ -225,6 +241,7 @@ static void usb_comm_fail(const char *fmt, ...)
 
 static void usb_comm_good(void)
 {
+	/* FIXME [#3541]: Clean up driver custom tracking and MAX tolerance */
 	if (comm_failures == 0) {
 		return;
 	}
@@ -295,7 +312,6 @@ static int usb_device_close(usb_dev_handle *handle)
 
 #if WITH_LIBUSB_1_0
 		libusb_close(handle);
-		libusb_exit(NULL);
 #else
 		ret = usb_close(handle);
 #endif
@@ -311,10 +327,12 @@ static int usb_device_open(usb_dev_handle **handlep, USBDevice_t *device, USBDev
 #if WITH_LIBUSB_1_0
 	libusb_device **devlist;
 	ssize_t devcount = 0;
-	libusb_device_handle *handle;
+	libusb_device_handle *handle = NULL;
 	struct libusb_device_descriptor dev_desc;
-	uint8_t bus_num;
-	/* TODO: consider device_addr */
+	uint8_t bus_num, device_addr;
+#if (defined WITH_USB_BUSPORT) && (WITH_USB_BUSPORT)
+	uint8_t bus_port;
+#endif
 	int i;
 #else  /* => WITH_LIBUSB_0_1 */
 	struct usb_bus	*bus;
@@ -322,9 +340,11 @@ static int usb_device_open(usb_dev_handle **handlep, USBDevice_t *device, USBDev
 
 	/* libusb base init */
 #if WITH_LIBUSB_1_0
-	if (libusb_init(NULL) < 0) {
-		libusb_exit(NULL);
-		fatal_with_errno(EXIT_FAILURE, "Failed to init libusb 1.0");
+	if (!libusb_inited) {
+		if (libusb_init(NULL) < 0) {
+			fatal_with_errno(EXIT_FAILURE, "Failed to init libusb 1.0");
+		}
+		libusb_inited = 1;
 	}
 #else  /* => WITH_LIBUSB_0_1 */
 	usb_init();
@@ -348,7 +368,21 @@ static int usb_device_open(usb_dev_handle **handlep, USBDevice_t *device, USBDev
 
 		USBDeviceMatcher_t	*m;
 		libusb_device *dev = devlist[i];
+		USBDevice_t descriptor_device;
 		libusb_get_device_descriptor(dev, &dev_desc);
+
+		memset(&descriptor_device, 0, sizeof(descriptor_device));
+		descriptor_device.VendorID = dev_desc.idVendor;
+		descriptor_device.ProductID = dev_desc.idProduct;
+		descriptor_device.bcdDevice = dev_desc.bcdDevice;
+
+		if (is_usb_device_supported(richcomm_usb_id, &descriptor_device) != SUPPORTED) {
+			upsdebugx(4, "Device [%04x:%04x] is not supported by this driver - skipping open",
+				dev_desc.idVendor, dev_desc.idProduct);
+			continue;
+		}
+
+		handle = NULL;
 		ret = libusb_open(dev, &handle);
 		*handlep = handle;
 #else  /* => WITH_LIBUSB_0_1 */
@@ -361,13 +395,23 @@ static int usb_device_open(usb_dev_handle **handlep, USBDevice_t *device, USBDev
 
 			int	i;
 			USBDeviceMatcher_t	*m;
+			USBDevice_t descriptor_device;
 
 			upsdebugx(3, "Checking USB device [%04x:%04x] (%s/%s)",
 				dev->descriptor.idVendor,
 				dev->descriptor.idProduct,
 				bus->dirname, dev->filename);
 
-			/* supported vendors are now checked by the supplied matcher */
+			memset(&descriptor_device, 0, sizeof(descriptor_device));
+			descriptor_device.VendorID = dev->descriptor.idVendor;
+			descriptor_device.ProductID = dev->descriptor.idProduct;
+			descriptor_device.bcdDevice = dev->descriptor.bcdDevice;
+
+			if (is_usb_device_supported(richcomm_usb_id, &descriptor_device) != SUPPORTED) {
+				upsdebugx(4, "Device [%04x:%04x] is not supported by this driver - skipping open",
+					dev->descriptor.idVendor, dev->descriptor.idProduct);
+				continue;
+			}
 
 			/* open the device */
 			*handlep = handle = usb_open(dev);
@@ -379,35 +423,84 @@ static int usb_device_open(usb_dev_handle **handlep, USBDevice_t *device, USBDev
 			}
 
 			/* collect the identifying information of this
-			   device. Note that this is safe, because
-			   there's no need to claim an interface for
-			   this (and therefore we do not yet need to
-			   detach any kernel drivers). */
+			 * device. Note that this is safe, because
+			 * there's no need to claim an interface for
+			 * this (and therefore we do not yet need to
+			 * detach any kernel drivers). */
 
 			free(device->Vendor);
 			free(device->Product);
 			free(device->Serial);
 			free(device->Bus);
+			free(device->Device);
+#if (defined WITH_USB_BUSPORT) && (WITH_USB_BUSPORT)
+			free(device->BusPort);
+#endif
 
 			memset(device, 0, sizeof(*device));
 
 #if WITH_LIBUSB_1_0
 			device->VendorID = dev_desc.idVendor;
 			device->ProductID = dev_desc.idProduct;
+			device->bcdDevice = dev_desc.bcdDevice;
+
 			bus_num = libusb_get_bus_number(dev);
 			device->Bus = (char *)malloc(4);
 			if (device->Bus == NULL) {
 				libusb_free_device_list(devlist, 1);
 				fatal_with_errno(EXIT_FAILURE, "Out of memory");
 			}
-			sprintf(device->Bus, "%03d", bus_num);
+			snprintf(device->Bus, 4, "%03d", bus_num);
+
+			device_addr = libusb_get_device_address(dev);
+			device->Device = (char *)malloc(4);
+			if (device->Device == NULL) {
+				libusb_free_device_list(devlist, 1);
+				fatal_with_errno(EXIT_FAILURE, "Out of memory");
+			}
+			if (device_addr > 0) {
+				snprintf(device->Device, 4, "%03d", device_addr);
+			} else {
+				upsdebugx(1, "%s: invalid libusb device address %i",
+					__func__, device_addr);
+				free(device->Device);
+				device->Device = NULL;
+			}
+
+#if (defined WITH_USB_BUSPORT) && (WITH_USB_BUSPORT)
+			bus_port = libusb_get_port_number(dev);
+			device->BusPort = (char *)malloc(4);
+			if (device->BusPort == NULL) {
+				libusb_free_device_list(devlist, 1);
+				fatal_with_errno(EXIT_FAILURE, "Out of memory");
+			}
+			if (bus_port > 0) {
+				snprintf(device->BusPort, 4, "%03d", bus_port);
+			} else {
+				upsdebugx(1, "%s: invalid libusb bus port %i",
+					__func__, bus_port);
+				free(device->BusPort);
+				device->BusPort = NULL;
+			}
+#endif
+
 			iManufacturer = dev_desc.iManufacturer;
 			iProduct = dev_desc.iProduct;
 			iSerialNumber = dev_desc.iSerialNumber;
 #else  /* => WITH_LIBUSB_0_1 */
 			device->VendorID = dev->descriptor.idVendor;
 			device->ProductID = dev->descriptor.idProduct;
+			device->bcdDevice = dev->descriptor.bcdDevice;
 			device->Bus = xstrdup(bus->dirname);
+			device->Device = xstrdup(dev->filename);
+#if (defined WITH_USB_BUSPORT) && (WITH_USB_BUSPORT)
+			device->BusPort = (char *)malloc(4);
+			if (device->BusPort == NULL) {
+				fatal_with_errno(EXIT_FAILURE, "Out of memory");
+			}
+			upsdebugx(2, "%s: NOTE: BusPort is always zero with libusb0", __func__);
+			snprintf(device->BusPort, 4, "%03d", 0);
+#endif
 			iManufacturer = dev->descriptor.iManufacturer;
 			iProduct = dev->descriptor.iProduct;
 			iSerialNumber = dev->descriptor.iSerialNumber;
@@ -464,6 +557,11 @@ static int usb_device_open(usb_dev_handle **handlep, USBDevice_t *device, USBDev
 			upsdebugx(4, "- Product      : %s", device->Product ? device->Product : "unknown");
 			upsdebugx(4, "- Serial Number: %s", device->Serial ? device->Serial : "unknown");
 			upsdebugx(4, "- Bus          : %s", device->Bus ? device->Bus : "unknown");
+			upsdebugx(4, "- Device       : %s", device->Device ? device->Device : "unknown");
+#if (defined WITH_USB_BUSPORT) && (WITH_USB_BUSPORT)
+			upsdebugx(4, "- Bus Port     : %s", device->BusPort ? device->BusPort : "unknown");
+#endif
+			upsdebugx(4, "- Device release number: %04x", device->bcdDevice);
 
 			for (m = matcher; m; m = m->next) {
 
@@ -490,6 +588,9 @@ static int usb_device_open(usb_dev_handle **handlep, USBDevice_t *device, USBDev
 				case -2:
 					upsdebugx(4, "matcher: unspecified error");
 					goto next_device;
+
+				default:
+					break;
 				}
 			}
 #ifdef HAVE_LIBUSB_SET_AUTO_DETACH_KERNEL_DRIVER
@@ -577,19 +678,49 @@ static int usb_device_open(usb_dev_handle **handlep, USBDevice_t *device, USBDev
 void upsdrv_initups(void)
 {
 	char	reply[REPLY_PACKETSIZE];
-	int	i;
+	char	*regex_array[USBMATCHER_REGEXP_ARRAY_LIMIT];
+	int	i, ret;
 
 	warn_if_bad_usb_port_filename(device_path);
 
-	for (i = 0; usb_device_open(&udev, &usbdevice, &device_matcher, &driver_callback) < 0; i++) {
+	regex_array[0] = getval("vendorid");
+	regex_array[1] = getval("productid");
+	regex_array[2] = getval("vendor");
+	regex_array[3] = getval("product");
+	regex_array[4] = getval("serial");
+	regex_array[5] = getval("bus");
+	regex_array[6] = getval("device");
+#if (defined WITH_USB_BUSPORT) && (WITH_USB_BUSPORT)
+	regex_array[7] = getval("busport");
+#else
+	if (getval("busport")) {
+		upslogx(LOG_WARNING, "\"busport\" is configured for the device, but is not actually handled by current build combination of NUT and libusb (ignored)");
+	}
+#endif
+
+	ret = USBNewRegexMatcher(&regex_matcher, regex_array, REG_ICASE | REG_EXTENDED);
+	switch (ret)
+	{
+	case -1:
+		fatal_with_errno(EXIT_FAILURE, "USBNewRegexMatcher");
+	case 0:
+		break;	/* all is well */
+	default:
+		fatalx(EXIT_FAILURE, "invalid regular expression: %s", regex_array[ret - 1]);
+	}
+
+	/* Apply user USB filters first, then confirm the device is supported. */
+	regex_matcher->next = &device_matcher;
+
+	for (i = 0; usb_device_open(&udev, &usbdevice, regex_matcher, &driver_callback) < 0; i++) {
 
 #ifndef WIN32
 		if ((i < 32) && (sleep(5) == 0)) {
-#else
-/*FIXME*/
+#else	/* WIN32 */
+/* FIXME NUT_WIN32_INCOMPLETE? */
 		sleep(5);
 		if ((i < 32)) {
-#endif
+#endif	/* WIN32 */
 			usb_comm_fail("Can't open USB device, retrying ...");
 			continue;
 		}
@@ -605,6 +736,13 @@ void upsdrv_initups(void)
 			"Fatal error: unusable configuration");
 	}
 
+	ret = USBNewExactMatcher(&reopen_matcher, &usbdevice);
+	if (ret) {
+		fatal_with_errno(EXIT_FAILURE, "USBNewExactMatcher");
+	}
+
+	reopen_matcher->next = regex_matcher;
+
 	/*
 	 * Read rubbish data a few times; the UPS doesn't seem to respond properly
 	 * the first few times after connecting
@@ -618,11 +756,24 @@ void upsdrv_initups(void)
 void upsdrv_cleanup(void)
 {
 	usb_device_close(udev);
+	USBFreeExactMatcher(reopen_matcher);
+	USBFreeRegexMatcher(regex_matcher);
 
 	free(usbdevice.Vendor);
 	free(usbdevice.Product);
 	free(usbdevice.Serial);
 	free(usbdevice.Bus);
+	free(usbdevice.Device);
+#if (defined WITH_USB_BUSPORT) && (WITH_USB_BUSPORT)
+	free(usbdevice.BusPort);
+#endif
+
+#if WITH_LIBUSB_1_0
+	if (libusb_inited) {
+		libusb_exit(NULL);
+		libusb_inited = 0;
+	}
+#endif
 }
 
 void upsdrv_initinfo(void)
@@ -633,22 +784,38 @@ void upsdrv_initinfo(void)
 
 	dstate_setinfo("ups.vendorid", "%04x", usbdevice.VendorID);
 	dstate_setinfo("ups.productid", "%04x", usbdevice.ProductID);
+
+	/* commands ----------------------------------------------- */
+	/* FIXME: Check with the device what our instcmd
+	 * (nee upsdrv_shutdown() contents) actually does!
+	 */
+	dstate_addcmd("shutdown.return");
+
+	/* install handlers */
+	upsh.instcmd = instcmd;
 }
 
 void upsdrv_updateinfo(void)
 {
 	char	reply[REPLY_PACKETSIZE];
 	int	ret, online, battery_normal;
+	int	reconnecting = (udev == NULL);
 
-	if (!udev) {
-		dstate_setinfo("driver.state", "reconnect.trying");
-		ret = usb_device_open(&udev, &usbdevice, &device_matcher, &driver_callback);
+	if (reconnecting) {
+		reconnect_trying(RECONNECT_TRYING);
 
+		ret = usb_device_open(&udev, &usbdevice, reopen_matcher, &driver_callback);
+
+		/* FIXIME: Other drivers have <1 check here */
 		if (ret < 0) {
+			dstate_datastale();
 			return;
 		}
-		dstate_setinfo("driver.state", "reconnect.updateinfo");
+
+		reconnect_trying(RECONNECT_UPDATEINFO);
 	}
+
+	memset(reply, 0, sizeof(reply));
 
 	ret = query_ups(reply);
 
@@ -656,6 +823,8 @@ void upsdrv_updateinfo(void)
 		usb_comm_fail("Query to UPS failed");
 		dstate_datastale();
 
+		/* Not accounting just yet with reconnect_trying(RECONNECT_TRYING),
+		 * to avoid off-by-one counter errors */
 		dstate_setinfo("driver.state", "reconnect.trying");
 		usb_device_close(udev);
 		udev = NULL;
@@ -665,6 +834,10 @@ void upsdrv_updateinfo(void)
 
 	usb_comm_good();
 	dstate_dataok();
+
+	if (reconnecting) {
+		reconnect_trying(RECONNECT_SUCCESS);
+	}
 
 	/*
 	 * 3rd bit of 4th byte indicates whether the UPS is on line (1)
@@ -681,68 +854,110 @@ void upsdrv_updateinfo(void)
 	status_init();
 
 	if (online) {
-	    status_set("OL");
+		status_set("OL");
 	} else {
-	    status_set("OB");
+		status_set("OB");
 	}
 
 	if (!battery_normal) {
-	    status_set("LB");
+		status_set("LB");
 	}
 
 	status_commit();
 }
 
-/*
- * The shutdown feature is a bit strange on this UPS IMHO, it
- * switches the polarity of the 'Shutdown UPS' signal, at which
- * point it will automatically power down once it loses power.
- *
- * It will still, however, be possible to poll the UPS and
- * reverse the polarity _again_, at which point it will
- * start back up once power comes back.
- *
- * Maybe this is the normal way, it just seems a bit strange.
- *
- * Please note, this function doesn't power the UPS off if
- * line power is connected.
- */
+/* handler for commands to be sent to UPS */
+static
+int instcmd(const char *cmdname, const char *extra)
+{
+	/* May be used in logging below, but not as a command argument */
+	NUT_UNUSED_VARIABLE(extra);
+	upsdebug_INSTCMD_STARTING(cmdname, extra);
+
+	/* Shutdown UPS */
+	if (!strcasecmp(cmdname, "shutdown.return"))
+	{
+		/* FIXME: Which one is this - "load.off",
+		 * "shutdown.stayoff" or "shutdown.return"?
+		 * Per legacy comments below it seems to
+		 * best fit "load.off", and then we would
+		 * want a "load.on" as well (is it different
+		 * given the talk of polarity inversion?),
+		 * except that "load.*" are to be immediate
+		 * and here it depends on line power state...
+		 */
+
+		/*
+		 * The shutdown feature is a bit strange on this UPS IMHO, it
+		 * switches the polarity of the 'Shutdown UPS' signal, at which
+		 * point it will automatically power down once it loses power.
+		 *
+		 * It will still, however, be possible to poll the UPS and
+		 * reverse the polarity _again_, at which point it will
+		 * start back up once power comes back.
+		 *
+		 * Maybe this is the normal way, it just seems a bit strange.
+		 *
+		 * Please note, this function doesn't power the UPS off if
+		 * line power is connected.
+		 */
+
+		/*
+		 * This packet shuts down the UPS, that is,
+		 * if it is not currently on line power
+		 */
+		char	prepare[QUERY_PACKETSIZE] = { 0x02, 0x00, 0x00, 0x00 };
+
+		/*
+		 * This should make the UPS turn itself back on once the
+		 * power comes back on; which is probably what we want
+		 */
+		char	restart[QUERY_PACKETSIZE] = { 0x02, 0x01, 0x00, 0x00 };
+		char	reply[REPLY_PACKETSIZE];
+
+		upslog_INSTCMD_POWERSTATE_CHANGE(cmdname, extra);
+		execute_and_retrieve_query(prepare, reply);
+
+		/*
+		 * have to wait a bit, the previous command seems
+		 * to be ignored if the second command comes right
+		 * behind it
+		 */
+		sleep(1);
+
+		execute_and_retrieve_query(restart, reply);
+
+		return STAT_INSTCMD_HANDLED;
+	}
+
+	upslog_INSTCMD_UNKNOWN(cmdname, extra);
+	return STAT_INSTCMD_UNKNOWN;
+}
+
 void upsdrv_shutdown(void)
 {
-	/*
-	 * This packet shuts down the UPS, that is,
-	 * if it is not currently on line power
+	/* Only implement "shutdown.default"; do not invoke
+	 * general handling of other `sdcommands` here */
+
+	/* FIXME: Check with the device what our instcmd
+	 * (nee upsdrv_shutdown() contents) actually does!
 	 */
-	char	prepare[QUERY_PACKETSIZE] = { 0x02, 0x00, 0x00, 0x00 };
-
-	/*
-	 * This should make the UPS turn itself back on once the
-	 * power comes back on; which is probably what we want
-	 */
-	char	restart[QUERY_PACKETSIZE] = { 0x02, 0x01, 0x00, 0x00 };
-	char	reply[REPLY_PACKETSIZE];
-
-	execute_and_retrieve_query(prepare, reply);
-
-	/*
-	 * have to, the previous command seems to be
-	 * ignored if the second command comes right
-	 * behind it
-	 */
-	sleep(1);
-
-
-	execute_and_retrieve_query(restart, reply);
+	int	ret = do_loop_shutdown_commands("shutdown.return", NULL);
+	if (handling_upsdrv_shutdown > 0)
+		set_exit_flag(ret == STAT_INSTCMD_HANDLED ? EF_EXIT_SUCCESS : EF_EXIT_FAILURE);
 }
 
 void upsdrv_help(void)
 {
 }
 
+/* optionally tweak prognames[] entries */
+void upsdrv_tweak_prognames(void)
+{
+}
+
 void upsdrv_makevartable(void)
 {
 	/* allow -x vendor=X, vendorid=X, product=X, productid=X, serial=X */
-	/* TODO: Uncomment while addressing https://github.com/networkupstools/nut/issues/1768
 	nut_usb_addvars();
-	*/
 }

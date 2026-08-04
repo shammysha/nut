@@ -21,9 +21,9 @@
 
 #ifndef WIN32
 #include <sys/ioctl.h>
-#else
+#else	/* WIN32 */
 #include "wincompat.h"
-#endif
+#endif	/* WIN32 */
 
 #include "main.h"
 #include "serial.h"
@@ -31,7 +31,7 @@
 #include "nut_stdint.h"
 
 #define DRIVER_NAME	"Generic contact-closure UPS driver"
-#define DRIVER_VERSION	"1.39"
+#define DRIVER_VERSION	"1.43"
 
 /* driver description structure */
 upsdrv_info_t upsdrv_info = {
@@ -180,6 +180,22 @@ static void parse_input_signals(const char *value, int *line, int *val)
 	upsdebugx(4, "%s: exit", __func__);
 }
 
+static int reconnect_ups(void)
+{
+	reconnect_trying(RECONNECT_TRYING);
+
+	upsdrv_cleanup();
+	upsdrv_initups();
+	if (INVALID_FD_SER(upsfd))
+		return 0;
+
+	reconnect_trying(RECONNECT_UPDATEINFO);
+	upsdrv_initinfo();
+
+	reconnect_trying(RECONNECT_SUCCESS);
+	return 1;
+}
+
 void upsdrv_initinfo(void)
 {
 	char	*v;
@@ -194,7 +210,7 @@ void upsdrv_initinfo(void)
 	}
 
 	/*
-	 User wants to override the input signal definitions. See also upsdrv_initups().
+	 * User wants to override the input signal definitions. See also upsdrv_initups().
 	 */
 	if ((v = getval("OL")) != NULL) {
 		parse_input_signals(v, &upstab[upstype].line_ol, &upstab[upstype].val_ol);
@@ -224,14 +240,15 @@ void upsdrv_updateinfo(void)
 
 #ifndef WIN32
 	ret = ioctl(upsfd, TIOCMGET, &flags);
-#else
+#else	/* WIN32 */
 	ret = w32_getcomm( upsfd, &flags );
-#endif
+#endif	/* WIN32 */
 
 	if (ret != 0) {
 		upslog_with_errno(LOG_INFO, "ioctl failed");
 		ser_comm_fail("Status read failed");
-		dstate_datastale();
+		if (!reconnect_ups())
+			dstate_datastale();
 		return;
 	}
 
@@ -310,37 +327,46 @@ static void set_ups_type(void)
 /* power down the attached load immediately */
 void upsdrv_shutdown(void)
 {
+	/* Only implement "shutdown.default"; do not invoke
+	 * general handling of other `sdcommands` here */
+
 	int	flags, ret;
 
 	if (upstype == -1) {
 		upslogx(LOG_ERR, "No upstype set - see help text / man page!");
-		set_exit_flag(-1);
-	        return;
+		if (handling_upsdrv_shutdown > 0)
+			set_exit_flag(EF_EXIT_FAILURE);
+		return;
 	}
 
 	flags = upstab[upstype].line_sd;
 
 	if (flags == -1) {
 		upslogx(LOG_ERR, "No shutdown command defined for this model!");
-		set_exit_flag(-1);
-	        return;
+		if (handling_upsdrv_shutdown > 0)
+			set_exit_flag(EF_EXIT_FAILURE);
+		return;
 	}
 
 	if (flags == TIOCM_ST) {
 
 #ifndef WIN32
-#ifndef HAVE_TCSENDBREAK
+# ifndef HAVE_TCSENDBREAK
 		upslogx(LOG_ERR, "Need to send a BREAK, but don't have tcsendbreak!");
-		set_exit_flag(-1);
-	        return;
-#endif
-#endif
+		if (handling_upsdrv_shutdown > 0)
+			set_exit_flag(EF_EXIT_FAILURE);
+		return;
+# endif
+#else	/* WIN32 */
+		NUT_WIN32_INCOMPLETE_DETAILED("Need to send a BREAK at this point, but not addressed for WIN32 yet");
+#endif	/* WIN32 */
 
 		ret = tcsendbreak(upsfd, 4901);
 
 		if (ret != 0) {
 			upslog_with_errno(LOG_ERR, "tcsendbreak");
-			set_exit_flag(-1);
+			if (handling_upsdrv_shutdown > 0)
+				set_exit_flag(EF_EXIT_FAILURE);
 		}
 
 		return;
@@ -348,14 +374,15 @@ void upsdrv_shutdown(void)
 
 #ifndef WIN32
 	ret = ioctl(upsfd, TIOCMSET, &flags);
-#else
+#else	/* WIN32 */
 	ret = w32_setcomm(upsfd,&flags);
-#endif
+#endif	/* WIN32 */
 
 	if (ret != 0) {
 		upslog_with_errno(LOG_ERR, "ioctl TIOCMSET");
-		set_exit_flag(-1);
-	        return;
+		if (handling_upsdrv_shutdown > 0)
+			set_exit_flag(EF_EXIT_FAILURE);
+		return;
 	}
 
 	if (getval("sdtime")) {
@@ -398,6 +425,11 @@ void upsdrv_help(void)
 	listtypes();
 }
 
+/* optionally tweak prognames[] entries */
+void upsdrv_tweak_prognames(void)
+{
+}
+
 void upsdrv_makevartable(void)
 {
 	addvar(VAR_VALUE, "upstype", "Set UPS type (required)");
@@ -422,6 +454,12 @@ void upsdrv_initups(void)
 
 	upsfd = ser_open(device_path);
 
+	if (INVALID_FD_SER(upsfd)) {
+		upslogx(LOG_WARNING, "%s: failed to open %s",
+			__func__, device_path);
+		/* \todo: Deal with the failure */
+	}
+
 	if (tcgetattr(upsfd, &tio)) {
 		fatal_with_errno(EXIT_FAILURE, "tcgetattr");
 	}
@@ -434,10 +472,10 @@ void upsdrv_initups(void)
 	}
 
 	/*
-	 See if the user wants to override the output signal definitions
-	 this must be done here, since we might go to upsdrv_shutdown()
-	 immediately. Input signal definition override is handled in
-	 upsdrv_initinfo()
+	 * See if the user wants to override the output signal definitions?
+	 * This must be done here, since we might go to upsdrv_shutdown()
+	 * immediately. Input signal definition override is handled in
+	 * upsdrv_initinfo()
 	 */
 	if ((v = getval("CP")) != NULL) {
 		parse_output_signals(v, &upstab[upstype].line_norm);
@@ -451,14 +489,19 @@ void upsdrv_initups(void)
 
 #ifndef WIN32
 	if (ioctl(upsfd, TIOCMSET, &upstab[upstype].line_norm)) {
-#else
+#else	/* WIN32 */
 	if (w32_setcomm(upsfd,&upstab[upstype].line_norm)) {
-#endif
+#endif	/* WIN32 */
 		fatal_with_errno(EXIT_FAILURE, "ioctl TIOCMSET");
 	}
 }
 
 void upsdrv_cleanup(void)
 {
-	ser_close(upsfd, device_path);
+	upsdebugx(1, "%s: begin", __func__);
+	if (VALID_FD_SER(upsfd)) {
+		ser_close(upsfd, device_path);
+		upsfd = ERROR_FD_SER;	/* invalidate the closed upsfd */
+	}
+	upsdebugx(1, "%s: end", __func__);
 }

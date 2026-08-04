@@ -3,13 +3,13 @@
  *  Copyright (C)
  *    2021 Thanos Chatziathanassiou <tchatzi@arx.net>
  *
- * Based on documentation found freely on 
+ * Based on documentation found freely on
  * https://www.socomec.com/files/live/sites/systemsite/files/GB-JBUS-MODBUS-for-Delphys-MP-and-Delphys-MX-operating-manual.pdf
  * but with dubious legal license. The document itself states:
- * ``CAUTION : “This is a product for restricted sales distribution to informed partners. 
- *   Installation restrictions or additional measures may be needed to prevent disturbances''
+ *   CAUTION : "This is a product for restricted sales distribution to informed partners.
+ *   Installation restrictions or additional measures may be needed to prevent disturbances"
  * YMMV
- * 
+ *
  *  This program is free software; you can redistribute it and/or modify
  *  it under the terms of the GNU General Public License as published by
  *  the Free Software Foundation; either version 2 of the License, or
@@ -30,8 +30,12 @@
 #include "main.h"
 #include <modbus.h>
 
-#define DRIVER_NAME	"Socomec jbus driver"
-#define DRIVER_VERSION	"0.07"
+#if !(defined NUT_MODBUS_LINKTYPE_STR)
+# define NUT_MODBUS_LINKTYPE_STR	"unknown"
+#endif
+
+#define DRIVER_NAME	"Socomec jbus driver (libmodbus link type: " NUT_MODBUS_LINKTYPE_STR ")"
+#define DRIVER_VERSION	"0.10"
 
 #define CHECK_BIT(var,pos) ((var) & (1<<(pos)))
 #define MODBUS_SLAVE_ID 1
@@ -55,7 +59,7 @@ void upsdrv_initinfo(void)
 {
 	uint16_t tab_reg[12];
 	int r;
-	
+
 	upsdebugx(2, "upsdrv_initinfo");
 
 	dstate_setinfo("device.mfr", "socomec jbus");
@@ -63,7 +67,7 @@ void upsdrv_initinfo(void)
 
 	upsdebugx(2, "initial read");
 
-	/* 
+	/*
 		this is a neat trick, but not really helpful right now
 		https://stackoverflow.com/questions/25811662/spliting-an-hex-into-2-hex-values/41733170#41733170
 		uint8_t *lowbyte;
@@ -75,12 +79,12 @@ void upsdrv_initinfo(void)
 	if (r == -1) {
 		fatalx(EXIT_FAILURE, "failed to read UPS code from JBUS. r is %d error %s", r, modbus_strerror(errno));
 	}
-	
+
 	upsdebugx(2, "read UPS Code %d", tab_reg[0]);
 
 	if (tab_reg[1]) {
 		upsdebugx(2, "read UPS Power %d (kVA * 10)", tab_reg[1]);
-		dstate_setinfo("ups.power", "%u", tab_reg[1]*100 );
+		dstate_setinfo("ups.power", "%u", (unsigned int)(tab_reg[1]*100) );
 	}
 
 	/* known Socomec Models */
@@ -88,11 +92,11 @@ void upsdrv_initinfo(void)
 		case 130:
 			dstate_setinfo("ups.model", "%s", "DIGYS");
 			break;
-		
+
 		case 515:
 			dstate_setinfo("ups.model", "%s", "DELPHYS MX");
 			break;
-		
+
 		case 516:
 			dstate_setinfo("ups.model", "%s", "DELPHYS MX elite");
 			break;
@@ -102,13 +106,13 @@ void upsdrv_initinfo(void)
 	}
 
 	if (tab_reg[3] && tab_reg[4] && tab_reg[5] && tab_reg[6] && tab_reg[7]) {
-		dstate_setinfo("ups.serial", "%c%c%c%c%c%c%c%c%c%c", 
-													  (tab_reg[3]&0xFF), (tab_reg[3]>>8),
-													  (tab_reg[4]&0xFF), (tab_reg[4]>>8),
-													  (tab_reg[5]&0xFF), (tab_reg[5]>>8),
-													  (tab_reg[6]&0xFF), (tab_reg[6]>>8),
-													  (tab_reg[7]&0xFF), (tab_reg[7]>>8)
-												);
+		dstate_setinfo("ups.serial", "%c%c%c%c%c%c%c%c%c%c",
+			(tab_reg[3]&0xFF), (tab_reg[3]>>8),
+			(tab_reg[4]&0xFF), (tab_reg[4]>>8),
+			(tab_reg[5]&0xFF), (tab_reg[5]>>8),
+			(tab_reg[6]&0xFF), (tab_reg[6]>>8),
+			(tab_reg[7]&0xFF), (tab_reg[7]>>8)
+			);
 	}
 
 	/* upsh.instcmd = instcmd; */
@@ -119,7 +123,7 @@ void upsdrv_updateinfo(void)
 {
 	uint16_t tab_reg[64];
 	int r;
-	
+
 	upsdebugx(2, "upsdrv_updateinfo");
 
 	status_init();
@@ -140,7 +144,7 @@ void upsdrv_updateinfo(void)
 
 	upsdebugx(2, "battery capacity (Ah * 10) %u", tab_reg[8]);
 	upsdebugx(2, "battery elements %u", tab_reg[9]);
-	
+
 	/* time and date */
 	r = mrir(modbus_ctx, 0x1360, 4, tab_reg);
 	if (r == -1) {
@@ -152,10 +156,10 @@ void upsdrv_updateinfo(void)
 
 	/* ups status */
 	r = mrir(modbus_ctx, 0x1020, 6, tab_reg);
-	
+
 	if (r == -1) {
 		upsdebugx(2, "Did not receive any data from the UPS at 0x1020 ! Ignoring ? r is %d error %s", r, modbus_strerror(errno));
-		/* 
+		/*
 		dstate_datastale();
 		return;
 		*/
@@ -193,7 +197,7 @@ void upsdrv_updateinfo(void)
 		upsdebugx(2, "Battery charging");
 	if (CHECK_BIT(tab_reg[1], 12))
 		upsdebugx(2, "Bypass input frequency out of tolerance");
-	
+
 	if (CHECK_BIT(tab_reg[2], 0))
 		upsdebugx(2, "Unit operating");
 
@@ -219,7 +223,7 @@ void upsdrv_updateinfo(void)
 
 	/* alarms */
 	r = mrir(modbus_ctx, 0x1040, 4, tab_reg);
-	
+
 	alarm_init();
 
 	if (r == -1) {
@@ -266,7 +270,7 @@ void upsdrv_updateinfo(void)
 		upsdebugx(2, "Battery charger fault");
 		alarm_set("Battery charger fault.");
 	}
-	
+
 	if (CHECK_BIT(tab_reg[1], 1))
 		upsdebugx(2, "Improper condition of use");
 	if (CHECK_BIT(tab_reg[1], 2))
@@ -308,7 +312,7 @@ void upsdrv_updateinfo(void)
 	if (CHECK_BIT(tab_reg[3], 3))
 		upsdebugx(2, "Synoptic alarm");
 	if (CHECK_BIT(tab_reg[3], 4)) {
-		upsdebugx(2, "Critical Rectifier fault"); 
+		upsdebugx(2, "Critical Rectifier fault");
 		alarm_set("Critical Rectifier fault.");
 	}
 	if (CHECK_BIT(tab_reg[3], 6)) {
@@ -369,7 +373,7 @@ void upsdrv_updateinfo(void)
 
 		if (tab_reg[15] != 0xFFFF)
 			dstate_setinfo("output.L1.current", "%u", tab_reg[15] );
-		
+
 		if (tab_reg[16] != 0xFFFF)
 		dstate_setinfo("output.L2.current", "%u", tab_reg[16] );
 
@@ -378,13 +382,13 @@ void upsdrv_updateinfo(void)
 	}
 
 	dstate_setinfo("battery.charge", "%u", tab_reg[4] );
-	dstate_setinfo("battery.capacity", "%u", (tab_reg[5]/10) );
+	dstate_setinfo("battery.capacity", "%u", (unsigned int)(tab_reg[5]/10) );
 	dstate_setinfo("battery.voltage", "%.2f", (double) (tab_reg[20]) / 10);
 	dstate_setinfo("battery.current", "%.2f", (double) (tab_reg[24]) / 10 );
 	dstate_setinfo("battery.runtime", "%u", tab_reg[23] );
 
-	dstate_setinfo("input.bypass.frequency", "%u", (tab_reg[18]/10) );
-	dstate_setinfo("output.frequency", "%u", (tab_reg[19]/10) );
+	dstate_setinfo("input.bypass.frequency", "%u", (unsigned int)(tab_reg[18]/10) );
+	dstate_setinfo("output.frequency", "%u", (unsigned int)(tab_reg[19]/10) );
 
 	if (tab_reg[22] != 0xFFFF) {
 		dstate_setinfo("ambient.1.present", "yes");
@@ -407,7 +411,7 @@ void upsdrv_updateinfo(void)
 	--essential
 	ups.status TRIM/BOOST/OVER
 	ups.alarm
-	
+
 	--dangerous
 	ups.shutdown
 	shutdown.return
@@ -428,12 +432,21 @@ void upsdrv_updateinfo(void)
 
 void upsdrv_shutdown(void)
 {
+	/* Only implement "shutdown.default"; do not invoke
+	 * general handling of other `sdcommands` here */
+
 	/* replace with a proper shutdown function */
 	upslogx(LOG_ERR, "shutdown not supported");
-	set_exit_flag(-1);
+	if (handling_upsdrv_shutdown > 0)
+		set_exit_flag(EF_EXIT_FAILURE);
 }
 
 void upsdrv_help(void)
+{
+}
+
+/* optionally tweak prognames[] entries */
+void upsdrv_tweak_prognames(void)
 {
 }
 
@@ -476,7 +489,7 @@ void upsdrv_cleanup(void)
 static int mrir(modbus_t * arg_ctx, int addr, int nb, uint16_t * dest)
 {
 	int r, i;
-	
+
 	/* zero out the thing, because we might have reused it */
 	for (i=0; i<nb; i++) {
 		dest[i] = 0;

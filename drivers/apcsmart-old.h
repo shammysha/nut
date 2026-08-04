@@ -24,7 +24,7 @@
 #include <ctype.h>
 #ifndef WIN32
 #include <sys/ioctl.h>
-#endif
+#endif	/* !WIN32 */
 #include "serial.h"
 #include "timehead.h"
 
@@ -191,13 +191,12 @@ static apc_vartab_t	apc_vartab[] = {
 	{ "battery.alarm.threshold",
 				0,			'k' },
 	/* todo:
-
-	   I = alarm enable (hex field) - split into alarm.n.enable
-	   J = alarm status (hex field) - split into alarm.n.status
-
-	0x15 = output voltage selection (APC_F_VOLT)
-	0x5C = load power (APC_POLL|APC_F_PERCENT)
-
+	 *
+	 *  I = alarm enable (hex field) - split into alarm.n.enable
+	 *  J = alarm status (hex field) - split into alarm.n.status
+	 *
+	 * 0x15 = output voltage selection (APC_F_VOLT)
+	 * 0x5C = load power (APC_POLL|APC_F_PERCENT)
 	 */
 
 	{NULL,		0,				0},

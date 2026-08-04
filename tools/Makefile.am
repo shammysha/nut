@@ -1,3 +1,14 @@
+# Network UPS Tools: generators and other tools
+
+# Export certain values for ccache which NUT ci_build.sh can customize,
+# to facilitate developer iteration re-runs of "make" later.
+# At least GNU and BSD make implementations are okay with this syntax.
+@NUT_AM_MAKE_CAN_EXPORT@@NUT_AM_EXPORT_CCACHE_NAMESPACE@export CCACHE_NAMESPACE=@CCACHE_NAMESPACE@
+@NUT_AM_MAKE_CAN_EXPORT@@NUT_AM_EXPORT_CCACHE_BASEDIR@export CCACHE_BASEDIR=@CCACHE_BASEDIR@
+@NUT_AM_MAKE_CAN_EXPORT@@NUT_AM_EXPORT_CCACHE_DIR@export CCACHE_DIR=@CCACHE_DIR@
+@NUT_AM_MAKE_CAN_EXPORT@@NUT_AM_EXPORT_CCACHE_PATH@export CCACHE_PATH=@CCACHE_PATH@
+@NUT_AM_MAKE_CAN_EXPORT@@NUT_AM_EXPORT_CCACHE_PATH@export PATH=@PATH_DURING_CONFIGURE@
+
 # SUBDIRS are explicitly a listing of all the directories that make
 # must recurse into BEFORE processing the current directory.
 #
@@ -9,12 +20,13 @@
 # to have nutscan-{usb,snmp}.h built before going into the nut-scanner
 # sub-directory. For good measure we also call this from nut-scanner's
 # make, to handle developer workflow (editing the *.c sources this uses).
-SUBDIRS = . nut-scanner
+SUBDIRS = . nut-scanner nutconf
 
-PYTHON = @PYTHON@
+PYTHON_DEFAULT = @PYTHON_DEFAULT@
 
 EXTRA_DIST = nut-usbinfo.pl nut-recorder.sh nut-ddl-dump.sh nut-dumpdiff.sh \
-  gitlog2changelog.py.in nut-snmpinfo.py.in driver-list-format.sh
+  gitlog2changelog.py.in gitlog2version.sh semver-compare.sh \
+  nut-snmpinfo.py.in driver-list-format.sh check-source-nonascii.pl
 
 # These files are generated for nut-scanner builds (and cleaned as any others),
 # and can change as respective SNMP/USB subdriver sources are iterated by a
@@ -33,17 +45,20 @@ GENERATED_USB_FILES = nut-scanner/nutscan-usb.h
 # after such fundamental changes the project should better run `autogen.sh`.
 
 # Hotplug output file
-GENERATED_USB_OS_FILES = $(top_builddir)/scripts/hotplug/libhid.usermap
+GENERATED_USB_OS_FILES = $(abs_top_builddir)/scripts/hotplug/libhid.usermap
 
 # udev output file
-GENERATED_USB_OS_FILES += $(top_builddir)/scripts/udev/nut-usbups.rules.in
+GENERATED_USB_OS_FILES += $(abs_top_builddir)/scripts/udev/nut-usbups.rules.in
 
 # BSD devd output file
-GENERATED_USB_OS_FILES += $(top_builddir)/scripts/devd/nut-usb.conf.in
+GENERATED_USB_OS_FILES += $(abs_top_builddir)/scripts/devd/nut-usb.conf.in
+
+# FreeBSD quirks output file
+GENERATED_USB_OS_FILES += $(abs_top_builddir)/scripts/devd/nut-usb.quirks
 
 # UPower output file
 # Note: unlike others above, this one is currently tracked in Git
-GENERATED_USB_OS_FILES += $(top_builddir)/scripts/upower/95-upower-hid.hwdb
+GENERATED_USB_OS_FILES += $(abs_top_builddir)/scripts/upower/95-upower-hid.hwdb
 
 CLEANFILES = $(GENERATED_SNMP_FILES) $(GENERATED_USB_FILES)
 # We do not clean away these files, some are even tracked in Git:
@@ -59,13 +74,13 @@ nut-scanner-deps-snmpinfo: $(GENERATED_SNMP_FILES)
 nut-scanner-deps-usb: $(GENERATED_USB_FILES)
 
 # The distributed nut-snmpinfo.py.in template is assumed to only differ from
-# a generated nut-snmpinfo.py by the @PYTHON@ shebang.
-$(GENERATED_SNMP_FILES): $(top_srcdir)/drivers/*-mib.c
-	@if [ -n "$(PYTHON)" ] && [ x"no" != x"$(PYTHON)" ] && $(PYTHON) -c 1; then \
-		echo "Regenerating the SNMP helper files in SRC dir with '$(PYTHON)'."; \
+# a generated nut-snmpinfo.py by the @PYTHON_DEFAULT@ shebang.
+$(GENERATED_SNMP_FILES): $(top_srcdir)/drivers/*-mib.c $(top_srcdir)/tools/nut-snmpinfo.py.in
+	@if [ -n "$(PYTHON_DEFAULT)" ] && [ x"no" != x"$(PYTHON_DEFAULT)" ] && $(PYTHON_DEFAULT) -c 1; then \
+		echo "Regenerating the SNMP helper files in SRC dir with '$(PYTHON_DEFAULT)'."; \
 		TOP_SRCDIR="$(top_srcdir)" ; export TOP_SRCDIR; \
 		TOP_BUILDDIR="$(top_builddir)" ; export TOP_BUILDDIR; \
-		cd $(builddir) && $(PYTHON) $(top_srcdir)/tools/nut-snmpinfo.py.in; \
+		cd $(builddir) && $(PYTHON_DEFAULT) $(top_srcdir)/tools/nut-snmpinfo.py.in; \
 	else \
 		echo "----------------------------------------------------------------------"; \
 		echo "Warning: Python is not available."; \
@@ -87,21 +102,22 @@ $(GENERATED_SNMP_FILES): $(top_srcdir)/drivers/*-mib.c
 # use files pre-generated in SRCDIR if those in BUILDDIR dir are empty
 # or did not appear.
 $(GENERATED_USB_OS_FILES): $(GENERATED_USB_FILES)
-	@test -s "$@" || echo "WARNING: GENERATED_USB_OS_FILES: '$@' is empty or missing; do not use this build to generate 'dist' tarballs" >&2
+	@test -s '$@' || echo "WARNING: GENERATED_USB_OS_FILES: '$@' is empty or missing; do not use this build to generate 'dist' tarballs" >&2
 	@$(MKDIR_P) "$(@D)"
-	@if ! test -s "$@" ; then \
+	@if test ! -s '$@' ; then \
 	    if test x"$(top_srcdir)" != x"$(top_builddir)" ; then \
-	        RELNAME="`echo "$@" | sed 's,^$(top_builddir)/*,,'`" ; \
+	        RELNAME="`echo '$@' | sed 's,^$(abs_top_builddir)/*,,'`" ; \
 	        SRCNAME="$(top_srcdir)/$${RELNAME}" ; \
 	        if test -s "$${SRCNAME}" ; then \
 	            echo "WARNING: GENERATED_USB_OS_FILES: using '$${SRCNAME}' for '$@'" >&2 ; \
-	            cp "$${SRCNAME}" "$@" ; \
+	            cp "$${SRCNAME}" '$@' ; \
 	        fi ; \
 	    fi ; \
 	 fi
-	@touch "$@"
+	@touch '$@'
 
-$(GENERATED_USB_FILES): $(top_srcdir)/drivers/*-hid.c $(top_srcdir)/drivers/*usb*.c $(top_srcdir)/drivers/nutdrv_qx.c
+# FIXME: Make use of @PERL[@] substitution and HAVE_PERL conditional?
+$(GENERATED_USB_FILES): $(top_srcdir)/drivers/*-hid.c $(top_srcdir)/drivers/*usb*.c $(top_srcdir)/drivers/nutdrv_qx.c $(top_srcdir)/tools/nut-usbinfo.pl
 	@if perl -e 1; then \
 		echo "Regenerating the USB helper files in SRC dir."; \
 		TOP_SRCDIR="$(top_srcdir)" ; export TOP_SRCDIR; \
@@ -122,13 +138,13 @@ $(GENERATED_USB_FILES): $(top_srcdir)/drivers/*-hid.c $(top_srcdir)/drivers/*usb
 # so it may write the files in "dist" case (read-only sources), but the script
 # is called from the distdir where its copy is present.
 # The distributed nut-snmpinfo.py.in template is assumed to only differ from
-# a generated nut-snmpinfo.py by the @PYTHON@ shebang.
+# a generated nut-snmpinfo.py by the @PYTHON_DEFAULT@ shebang.
 dist-hook:
-	@if [ -n "$(PYTHON)" ] && [ x"no" != x"$(PYTHON)" ] && $(PYTHON) -c 1; then \
-		echo "Regenerating the SNMP helper files in DIST dir with '$(PYTHON)'."; \
+	@if [ -n "$(PYTHON_DEFAULT)" ] && [ x"no" != x"$(PYTHON_DEFAULT)" ] && $(PYTHON_DEFAULT) -c 1; then \
+		echo "Regenerating the SNMP helper files in DIST dir with '$(PYTHON_DEFAULT)'."; \
 		TOP_SRCDIR="$(top_srcdir)" ; export TOP_SRCDIR; \
 		TOP_BUILDDIR="$(top_builddir)" ; export TOP_BUILDDIR; \
-		$(PYTHON) $(distdir)/nut-snmpinfo.py.in; \
+		$(PYTHON_DEFAULT) $(distdir)/nut-snmpinfo.py.in; \
 	else \
 		echo "----------------------------------------------------------------------"; \
 		echo "Warning: Python is not available."; \
@@ -148,8 +164,6 @@ dist-hook:
 		echo "----------------------------------------------------------------------"; \
 	fi
 
-	@$(distdir)/driver-list-format.sh;
-
 MAINTAINERCLEANFILES = Makefile.in .dirstamp
 
 # Can be recreated by `make` or `configure`,
@@ -158,3 +172,6 @@ DISTCLEANFILES = gitlog2changelog.py
 DISTCLEANFILES += nut-snmpinfo.py
 
 .PHONY: nut-scanner-deps nut-scanner-snmp-deps nut-scanner-usb-deps
+
+# Helper for only the enabled libs to get built:
+all-libs-local: nut-scanner-deps

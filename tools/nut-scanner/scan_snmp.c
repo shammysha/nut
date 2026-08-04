@@ -1,6 +1,7 @@
 /*
  *  Copyright (C) 2011 - EATON
  *  Copyright (C) 2016-2021 - EATON - Various threads-related improvements
+ *  Copyright (C) 2020-2026 - Jim Klimov <jimklimov+nut@gmail.com> - support and modernization of codebase
  *
  *  This program is free software; you can redistribute it and/or modify
  *  it under the terms of the GNU General Public License as published by
@@ -20,6 +21,7 @@
 /*! \file scan_snmp.c
     \brief detect NUT supported SNMP devices
     \author Frederic Bohe <FredericBohe@Eaton.com>
+    \author Jim Klimov <EvgenyKlimov@Eaton.com>
     \author Arnaud Quette <ArnaudQuette@Eaton.com>
     \author Jim Klimov <EvgenyKlimov@eaton.com>
 */
@@ -28,54 +30,88 @@
 #include "nut-scan.h"
 #include "nut_stdint.h"
 
-#ifdef WITH_SNMP
+/* externally visible to nutscan-init */
+int nutscan_unload_snmp_library(void);
+
+#if (defined WITH_SNMP) && WITH_SNMP
 
 #ifndef WIN32
-#include <sys/socket.h>
-#else
-#undef _WIN32_WINNT
-#endif
+# include <sys/socket.h>
+#else	/* WIN32 */
+# undef _WIN32_WINNT
+#endif	/* WIN32 */
 
-#include <stdio.h>
 #include <string.h>
+#include <stdio.h>
 #include <ltdl.h>
 
 /* workaround for buggy Net-SNMP config
  * from drivers/snmp-ups.h */
 #ifdef PACKAGE_BUGREPORT
-#undef PACKAGE_BUGREPORT
+# undef PACKAGE_BUGREPORT
 #endif
 
 #ifdef PACKAGE_NAME
-#undef PACKAGE_NAME
+# undef PACKAGE_NAME
 #endif
 
 #ifdef PACKAGE_VERSION
-#undef PACKAGE_VERSION
+# undef PACKAGE_VERSION
 #endif
 
 #ifdef PACKAGE_STRING
-#undef PACKAGE_STRING
+# undef PACKAGE_STRING
 #endif
 
 #ifdef PACKAGE_TARNAME
-#undef PACKAGE_TARNAME
+# undef PACKAGE_TARNAME
 #endif
 
+#ifdef PACKAGE_URL
+# undef PACKAGE_URL
+#endif
+
+#if (defined HAVE_PRAGMA_GCC_DIAGNOSTIC_PUSH_POP) && (defined HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_UNUSED_PARAMETER)
+# pragma GCC diagnostic push
+# pragma GCC diagnostic ignored "-Wunused-parameter"
+#endif
+#ifdef __clang__
+# pragma clang diagnostic push
+# pragma clang diagnostic ignored "-Wunused-parameter"
+#endif
+/* These tend to have inlined API implementations as empty braces,
+ * causing warnings about unused parameters.
+ */
 #include <net-snmp/net-snmp-config.h>
 #include <net-snmp/net-snmp-includes.h>
+
+#ifdef __clang__
+# pragma clang diagnostic pop
+#endif
+#if (defined HAVE_PRAGMA_GCC_DIAGNOSTIC_PUSH_POP) && (defined HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_UNUSED_PARAMETER)
+# pragma GCC diagnostic pop
+#endif
+
 #include "nutscan-snmp.h"
 
 /* Address API change */
 #if ( ! NUT_HAVE_LIBNETSNMP_usmAESPrivProtocol ) && ( ! defined usmAESPrivProtocol )
-#define USMAESPRIVPROTOCOL "usmAES128PrivProtocol"
-#define USMAESPRIVPROTOCOL_PTR usmAES128PrivProtocol
+# define USMAESPRIVPROTOCOL "usmAES128PrivProtocol"
+# define USMAESPRIVPROTOCOL_PTR usmAES128PrivProtocol
 #else
-#define USMAESPRIVPROTOCOL "usmAESPrivProtocol"
-#define USMAESPRIVPROTOCOL_PTR usmAESPrivProtocol
+# define USMAESPRIVPROTOCOL "usmAESPrivProtocol"
+# define USMAESPRIVPROTOCOL_PTR usmAESPrivProtocol
 #endif
 
 #define SysOID ".1.3.6.1.2.1.1.2.0"
+
+/* This variable collects device(s) from a sequential or parallel scan,
+ * is returned to caller, and cleared to allow subsequent independent scans */
+static nutscan_device_t * dev_ret = NULL;
+#ifdef HAVE_PTHREAD
+static pthread_mutex_t dev_mutex;
+#endif
+static useconds_t g_usec_timeout ;
 
 /* use explicit booleans */
 #ifndef FALSE
@@ -84,17 +120,13 @@ typedef enum ebool { FALSE = 0, TRUE } bool_t;
 typedef int bool_t;
 #endif
 
-static nutscan_device_t * dev_ret = NULL;
-#ifdef HAVE_PTHREAD
-static pthread_mutex_t dev_mutex;
-#endif
-static useconds_t g_usec_timeout ;
-
 #ifndef WITH_SNMP_STATIC
 /* dynamic link library stuff */
 static lt_dlhandle dl_handle = NULL;
 static const char *dl_error = NULL;
-#endif
+static char *dl_saved_libname = NULL;
+#endif	/* WITH_SNMP_STATIC */
+static int nut_initialized_snmp = 0;
 
 static void (*nut_init_snmp)(const char *type);
 static void (*nut_snmp_sess_init)(netsnmp_session * session);
@@ -155,12 +187,27 @@ static oid *nut_usmHMAC256SHA384AuthProtocol;
 static oid *nut_usmHMAC384SHA512AuthProtocol;
 #endif
 
-/* return 0 on error; visible externally */
-int nutscan_load_snmp_library(const char *libname_path);
+/* Return 0 on success, -1 on error e.g. "was not loaded";
+ * other values may be possible if lt_dlclose() errors set them;
+ * visible externally */
+#ifndef WITH_SNMP_STATIC
+int nutscan_unload_library(int *avail, lt_dlhandle *pdl_handle, char **libpath);
+#endif
+int nutscan_unload_snmp_library(void)
+{
+#if (defined WITH_SNMP_STATIC) && WITH_SNMP_STATIC
+	return 0;
+#else
+	nut_initialized_snmp = 0;
+	return nutscan_unload_library(&nutscan_avail_snmp, &dl_handle, &dl_saved_libname);
+#endif
+}
 
+/* Return 0 on error; visible externally */
+int nutscan_load_snmp_library(const char *libname_path);
 int nutscan_load_snmp_library(const char *libname_path)
 {
-#ifdef WITH_SNMP_STATIC
+#if (defined WITH_SNMP_STATIC) && WITH_SNMP_STATIC
 	/* With MinGW, the netsnmp library may be linked statically (no dll) */
 	NUT_UNUSED_VARIABLE(libname_path);
 
@@ -172,72 +219,75 @@ int nutscan_load_snmp_library(const char *libname_path)
 #  pragma GCC diagnostic push
 #  pragma GCC diagnostic ignored "-Wpedantic"
 # endif
-	*(void **) (&nut_init_snmp) = init_snmp;
+	*(void **) (&nut_init_snmp) =
+		init_snmp;
 	*(void **) (&nut_snmp_sess_init) =
-				snmp_sess_init;
+		snmp_sess_init;
 	*(void **) (&nut_snmp_sess_open) =
-				snmp_sess_open;
+		snmp_sess_open;
 	*(void **) (&nut_snmp_sess_close) =
-				snmp_sess_close;
+		snmp_sess_close;
 	*(void **) (&nut_snmp_sess_session) =
-				snmp_sess_session;
+		snmp_sess_session;
 	*(void **) (&nut_snmp_parse_oid) =
-				snmp_parse_oid;
+		snmp_parse_oid;
 	*(void **) (&nut_snmp_pdu_create) =
-				snmp_pdu_create;
+		snmp_pdu_create;
 	*(void **) (&nut_snmp_add_null_var) =
-				snmp_add_null_var;
+		snmp_add_null_var;
 	*(void **) (&nut_snmp_sess_synch_response) =
-			snmp_sess_synch_response;
+		snmp_sess_synch_response;
 	*(void **) (&nut_snmp_oid_compare) =
-				snmp_oid_compare;
-	*(void **) (&nut_snmp_free_pdu) = snmp_free_pdu;
-	*(void **) (&nut_generate_Ku) = generate_Ku;
+		snmp_oid_compare;
+	*(void **) (&nut_snmp_free_pdu) =
+		snmp_free_pdu;
+	*(void **) (&nut_generate_Ku) =
+		generate_Ku;
 	*(void **) (&nut_snmp_out_toggle_options) =
-				snmp_out_toggle_options;
+		snmp_out_toggle_options;
 	*(void **) (&nut_snmp_api_errstring) =
-				snmp_api_errstring;
+		snmp_api_errstring;
 
 	/* Note: this one is an (int) exposed by netsnmp, not a function! */
 	nut_snmp_errno = &snmp_errno;
 
 #if NUT_HAVE_LIBNETSNMP_usmAESPrivProtocol || NUT_HAVE_LIBNETSNMP_usmAES128PrivProtocol
 	*(void **) (&nut_usmAESPrivProtocol) =
-				USMAESPRIVPROTOCOL_PTR;
+		USMAESPRIVPROTOCOL_PTR;
 #endif
 #if NUT_HAVE_LIBNETSNMP_usmHMACMD5AuthProtocol
 	*(void **) (&nut_usmHMACMD5AuthProtocol) =
-			usmHMACMD5AuthProtocol;
+		usmHMACMD5AuthProtocol;
 #endif
 #if NUT_HAVE_LIBNETSNMP_usmHMACSHA1AuthProtocol
 	*(void **) (&nut_usmHMACSHA1AuthProtocol) =
-			usmHMACSHA1AuthProtocol;
+		usmHMACSHA1AuthProtocol;
 #endif
 #if NUT_HAVE_LIBNETSNMP_usmDESPrivProtocol
 	*(void **) (&nut_usmDESPrivProtocol) =
-			usmDESPrivProtocol;
+		usmDESPrivProtocol;
 #endif
 #if NUT_HAVE_LIBNETSNMP_DRAFT_BLUMENTHAL_AES_04
 # if NUT_HAVE_LIBNETSNMP_usmAES192PrivProtocol
 	*(void **) (&nut_usmAES192PrivProtocol) =
-			usmAES192PrivProtocol;
+		usmAES192PrivProtocol;
 # endif
 # if NUT_HAVE_LIBNETSNMP_usmAES256PrivProtocol
 	*(void **) (&nut_usmAES256PrivProtocol) =
-			usmAES256PrivProtocol;
+		usmAES256PrivProtocol;
 # endif
 #endif
 #if NUT_HAVE_LIBNETSNMP_usmHMAC192SHA256AuthProtocol
 	*(void **) (&nut_usmHMAC192SHA256AuthProtocol) =
-			usmHMAC192SHA256AuthProtocol;
+		usmHMAC192SHA256AuthProtocol;
 #endif
 #if NUT_HAVE_LIBNETSNMP_usmHMAC256SHA384AuthProtocol
 	*(void **) (&nut_usmHMAC256SHA384AuthProtocol) =
-			usmHMAC256SHA384AuthProtocol;
+		usmHMAC256SHA384AuthProtocol;
 #endif
 #if NUT_HAVE_LIBNETSNMP_usmHMAC384SHA512AuthProtocol
 	*(void **) (&nut_usmHMAC384SHA512AuthProtocol) =
-			usmHMAC384SHA512AuthProtocol;
+		usmHMAC384SHA512AuthProtocol;
 #endif
 
 # if (defined HAVE_PRAGMA_GCC_DIAGNOSTIC_PUSH_POP)
@@ -245,9 +295,11 @@ int nutscan_load_snmp_library(const char *libname_path)
 # endif
 
 #else	/* not WITH_SNMP_STATIC */
+	char	*symbol = NULL;
+
 	if (dl_handle != NULL) {
 		/* if previous init failed */
-		if (dl_handle == (void *)1) {
+		if (dl_handle == (lt_dlhandle)1) {
 			return 0;
 		}
 		/* init has already been done */
@@ -255,12 +307,12 @@ int nutscan_load_snmp_library(const char *libname_path)
 	}
 
 	if (libname_path == NULL) {
-		upsdebugx(1, "SNMP library not found. SNMP search disabled");
+		upsdebugx(0, "SNMP library not found. SNMP search disabled.");
 		return 0;
 	}
 
 	if (lt_dlinit() != 0) {
-		upsdebugx(1, "Error initializing lt_init");
+		upsdebugx(0, "%s: Error initializing lt_dlinit", __func__);
 		return 0;
 	}
 
@@ -270,96 +322,104 @@ int nutscan_load_snmp_library(const char *libname_path)
 		goto err;
 	}
 
-	lt_dlerror();	/* Clear any existing error */
-	*(void **) (&nut_init_snmp) = lt_dlsym(dl_handle, "init_snmp");
+	upsdebugx(2, "%s: lt_dlopen() succeeded, searching for needed methods", __func__);
+
+	/* Clear any existing error */
+	lt_dlerror();
+
+	*(void **) (&nut_init_snmp) = lt_dlsym(dl_handle,
+		symbol = "init_snmp");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
 
 	*(void **) (&nut_snmp_sess_init) = lt_dlsym(dl_handle,
-							"snmp_sess_init");
+		symbol = "snmp_sess_init");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
 
 	*(void **) (&nut_snmp_sess_open) = lt_dlsym(dl_handle,
-							"snmp_sess_open");
+		symbol = "snmp_sess_open");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
 
 	*(void **) (&nut_snmp_sess_close) = lt_dlsym(dl_handle,
-							"snmp_sess_close");
+		symbol = "snmp_sess_close");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
 
 	*(void **) (&nut_snmp_sess_session) = lt_dlsym(dl_handle,
-							"snmp_sess_session");
+		symbol = "snmp_sess_session");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
 
 	*(void **) (&nut_snmp_parse_oid) = lt_dlsym(dl_handle,
-							"snmp_parse_oid");
+		symbol = "snmp_parse_oid");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
 
 	*(void **) (&nut_snmp_pdu_create) = lt_dlsym(dl_handle,
-							"snmp_pdu_create");
+		symbol = "snmp_pdu_create");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
 
 	*(void **) (&nut_snmp_add_null_var) = lt_dlsym(dl_handle,
-							"snmp_add_null_var");
+		symbol = "snmp_add_null_var");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
 
 	*(void **) (&nut_snmp_sess_synch_response) = lt_dlsym(dl_handle,
-						"snmp_sess_synch_response");
+		symbol = "snmp_sess_synch_response");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
 
 	*(void **) (&nut_snmp_oid_compare) = lt_dlsym(dl_handle,
-							"snmp_oid_compare");
+		symbol = "snmp_oid_compare");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
 
-	*(void **) (&nut_snmp_free_pdu) = lt_dlsym(dl_handle, "snmp_free_pdu");
+	*(void **) (&nut_snmp_free_pdu) = lt_dlsym(dl_handle,
+		symbol = "snmp_free_pdu");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
 
-	*(void **) (&nut_generate_Ku) = lt_dlsym(dl_handle, "generate_Ku");
+	*(void **) (&nut_generate_Ku) = lt_dlsym(dl_handle,
+		symbol = "generate_Ku");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
 
 	*(void **) (&nut_snmp_out_toggle_options) = lt_dlsym(dl_handle,
-							"snmp_out_toggle_options");
+		symbol = "snmp_out_toggle_options");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
 
 	*(void **) (&nut_snmp_api_errstring) = lt_dlsym(dl_handle,
-							"snmp_api_errstring");
+		symbol = "snmp_api_errstring");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
 
-	*(void **) (&nut_snmp_errno) = lt_dlsym(dl_handle, "snmp_errno");
+	*(void **) (&nut_snmp_errno) = lt_dlsym(dl_handle,
+		symbol = "snmp_errno");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
 
 #if NUT_HAVE_LIBNETSNMP_usmAESPrivProtocol || NUT_HAVE_LIBNETSNMP_usmAES128PrivProtocol
 	*(void **) (&nut_usmAESPrivProtocol) = lt_dlsym(dl_handle,
-							USMAESPRIVPROTOCOL);
+		symbol = USMAESPRIVPROTOCOL);
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
@@ -367,7 +427,7 @@ int nutscan_load_snmp_library(const char *libname_path)
 
 #if NUT_HAVE_LIBNETSNMP_usmHMACMD5AuthProtocol
 	*(void **) (&nut_usmHMACMD5AuthProtocol) = lt_dlsym(dl_handle,
-						"usmHMACMD5AuthProtocol");
+		symbol = "usmHMACMD5AuthProtocol");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
@@ -375,7 +435,7 @@ int nutscan_load_snmp_library(const char *libname_path)
 
 #if NUT_HAVE_LIBNETSNMP_usmHMACSHA1AuthProtocol
 	*(void **) (&nut_usmHMACSHA1AuthProtocol) = lt_dlsym(dl_handle,
-						"usmHMACSHA1AuthProtocol");
+		symbol = "usmHMACSHA1AuthProtocol");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
@@ -383,7 +443,7 @@ int nutscan_load_snmp_library(const char *libname_path)
 
 #if NUT_HAVE_LIBNETSNMP_usmDESPrivProtocol
 	*(void **) (&nut_usmDESPrivProtocol) = lt_dlsym(dl_handle,
-						"usmDESPrivProtocol");
+		symbol = "usmDESPrivProtocol");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
@@ -392,7 +452,7 @@ int nutscan_load_snmp_library(const char *libname_path)
 #if NUT_HAVE_LIBNETSNMP_DRAFT_BLUMENTHAL_AES_04
 # if NUT_HAVE_LIBNETSNMP_usmAES192PrivProtocol
 	*(void **) (&nut_usmAES192PrivProtocol) = lt_dlsym(dl_handle,
-						"usmAES192PrivProtocol");
+		symbol = "usmAES192PrivProtocol");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
@@ -400,7 +460,7 @@ int nutscan_load_snmp_library(const char *libname_path)
 
 # if NUT_HAVE_LIBNETSNMP_usmAES256PrivProtocol
 	*(void **) (&nut_usmAES256PrivProtocol) = lt_dlsym(dl_handle,
-						"usmAES256PrivProtocol");
+		symbol = "usmAES256PrivProtocol");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
@@ -409,7 +469,7 @@ int nutscan_load_snmp_library(const char *libname_path)
 
 #if NUT_HAVE_LIBNETSNMP_usmHMAC192SHA256AuthProtocol
 	*(void **) (&nut_usmHMAC192SHA256AuthProtocol) = lt_dlsym(dl_handle,
-						"usmHMAC192SHA256AuthProtocol");
+		symbol = "usmHMAC192SHA256AuthProtocol");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
@@ -417,7 +477,7 @@ int nutscan_load_snmp_library(const char *libname_path)
 
 #if NUT_HAVE_LIBNETSNMP_usmHMAC256SHA384AuthProtocol
 	*(void **) (&nut_usmHMAC256SHA384AuthProtocol) = lt_dlsym(dl_handle,
-						"usmHMAC256SHA384AuthProtocol");
+		symbol = "usmHMAC256SHA384AuthProtocol");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
@@ -425,23 +485,38 @@ int nutscan_load_snmp_library(const char *libname_path)
 
 #if NUT_HAVE_LIBNETSNMP_usmHMAC384SHA512AuthProtocol
 	*(void **) (&nut_usmHMAC384SHA512AuthProtocol) = lt_dlsym(dl_handle,
-						"usmHMAC384SHA512AuthProtocol");
+		symbol = "usmHMAC384SHA512AuthProtocol");
 	if ((dl_error = lt_dlerror()) != NULL) {
 		goto err;
 	}
 #endif /* NUT_HAVE_LIBNETSNMP_usmHMAC384SHA512AuthProtocol */
 
-#endif	/* WITH_SNMP_STATIC */
+	/* Passed final lt_dlsym() */
+	symbol = NULL;
+
+	if (dl_saved_libname)
+		free(dl_saved_libname);
+	dl_saved_libname = xstrdup(libname_path);
+
+#endif	/* not WITH_SNMP_STATIC */
 
 	return 1;
 
 #ifndef WITH_SNMP_STATIC
 err:
-	fprintf(stderr,
-		"Cannot load SNMP library (%s) : %s. SNMP search disabled.\n",
-		libname_path, dl_error);
-	dl_handle = (void *)1;
+	upsdebugx(0,
+		"Cannot load SNMP library (%s) : %s%s%s%s. SNMP search disabled.",
+		libname_path, dl_error,
+		symbol ? " Error happened during search for symbol '" : "",
+		symbol ? symbol : "",
+		symbol ? "'" : ""
+		);
+	dl_handle = (lt_dlhandle)1;
 	lt_dlexit();
+	if (dl_saved_libname) {
+		free(dl_saved_libname);
+		dl_saved_libname = NULL;
+	}
 	return 0;
 #endif	/* not WITH_SNMP_STATIC */
 }
@@ -461,9 +536,11 @@ static void scan_snmp_add_device(nutscan_snmp_t * sec, struct snmp_pdu *response
 	dev = nutscan_new_device();
 	dev->type = TYPE_SNMP;
 	dev->driver = strdup("snmp-ups");
+	/* FIXME: Should the IPv6 address here be bracketed?
+	 *  Does our driver support the notation? */
 	dev->port = strdup(session->peername);
 	if (response != NULL) {
-		buf = malloc (response->variables->val_len + 1);
+		buf = (char*)malloc (response->variables->val_len + 1);
 		if (buf) {
 			memcpy(buf, response->variables->val.string,
 				response->variables->val_len);
@@ -503,7 +580,7 @@ static void scan_snmp_add_device(nutscan_snmp_t * sec, struct snmp_pdu *response
 		}
 	}
 	else {
-		buf = malloc (session->community_len + 1);
+		buf = (char*)malloc(session->community_len + 1);
 		if (buf) {
 			memcpy(buf, session->community,
 				session->community_len);
@@ -558,8 +635,8 @@ static struct snmp_pdu * scan_snmp_get_oid(char* oid_str, void* handle)
 	 || response->variables == NULL
 	 || response->variables->name == NULL
 	 || ((*nut_snmp_oid_compare)(response->variables->name,
-	        response->variables->name_length,
-	        name, name_len) != 0)
+		response->variables->name_length,
+		name, name_len) != 0)
 	 || response->variables->val.string == NULL
 	) {
 		(*nut_snmp_free_pdu)(response);
@@ -639,15 +716,16 @@ static int init_session(struct snmp_session * snmp_sess, nutscan_snmp_t * sec)
 		else if (strcmp(sec->secLevel, "authPriv") == 0)
 			snmp_sess->securityLevel = SNMP_SEC_LEVEL_AUTHPRIV;
 		else {
-			fprintf(stderr,
-				"Bad SNMPv3 securityLevel: %s\n",
-				sec->secLevel);
+			upsdebugx(0, "WARNING: %s: "
+				"Bad SNMPv3 securityLevel: %s",
+				__func__, sec->secLevel);
 			return 0;
 		}
 
 		/* Security name */
 		if (sec->secName == NULL) {
-			fprintf(stderr, "securityName is required for SNMPv3\n");
+			upsdebugx(0, "WARNING: %s: securityName is required for SNMPv3",
+				__func__);
 			return 0;
 		}
 		snmp_sess->securityName = strdup(sec->secName);
@@ -662,20 +740,20 @@ static int init_session(struct snmp_session * snmp_sess, nutscan_snmp_t * sec)
 		switch (snmp_sess->securityLevel) {
 			case SNMP_SEC_LEVEL_AUTHNOPRIV:
 				if (sec->authPassword == NULL) {
-					fprintf(stderr,
+					upsdebugx(0, "WARNING: %s: "
 						"authPassword is required "
-						"for SNMPv3 in %s mode\n",
-						sec->secLevel);
+						"for SNMPv3 in %s mode",
+						__func__, sec->secLevel);
 					return 0;
 				}
 				break;
 			case SNMP_SEC_LEVEL_AUTHPRIV:
 				if ((sec->authPassword == NULL) ||
 					(sec->privPassword == NULL)) {
-					fprintf(stderr,
+					upsdebugx(0, "WARNING: %s: "
 						"authPassword and privPassword are "
-						"required for SNMPv3 in %s mode\n",
-						sec->secLevel);
+						"required for SNMPv3 in %s mode",
+						__func__, sec->secLevel);
 					return 0;
 				}
 				break;
@@ -737,9 +815,9 @@ static int init_session(struct snmp_session * snmp_sess, nutscan_snmp_t * sec)
 #else
 			{
 #endif
-				fprintf(stderr,
-					"Bad SNMPv3 authProtocol: %s\n",
-					sec->authProtocol);
+				upsdebugx(0, "WARNING: %s: "
+					"Bad SNMPv3 authProtocol: %s",
+					__func__, sec->authProtocol);
 				return 0;
 			}
 		}
@@ -759,21 +837,23 @@ static int init_session(struct snmp_session * snmp_sess, nutscan_snmp_t * sec)
 #if (defined HAVE_PRAGMA_GCC_DIAGNOSTIC_PUSH_POP) && ( (defined HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_TYPE_LIMITS) || (defined HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_TAUTOLOGICAL_CONSTANT_OUT_OF_RANGE_COMPARE) )
 # pragma GCC diagnostic pop
 #endif
-			fprintf(stderr, "Bad SNMPv3 securityAuthProtoLen: %" PRIuSIZE,
-				snmp_sess->securityAuthProtoLen);
+			upsdebugx(0, "WARNING: %s: Bad SNMPv3 securityAuthProtoLen: %" PRIuSIZE,
+				__func__, snmp_sess->securityAuthProtoLen);
 			return 0;
 		}
-		if ((*nut_generate_Ku)(snmp_sess->securityAuthProto,
-					(u_int)snmp_sess->securityAuthProtoLen,
-					(unsigned char *) sec->authPassword,
-					strlen(sec->authPassword),
-					snmp_sess->securityAuthKey,
-					&snmp_sess->securityAuthKeyLen)
-					!= SNMPERR_SUCCESS
+		if ((*nut_generate_Ku)(
+			snmp_sess->securityAuthProto,
+			(u_int)snmp_sess->securityAuthProtoLen,
+			(unsigned char *) sec->authPassword,
+			strlen(sec->authPassword),
+			snmp_sess->securityAuthKey,
+			&snmp_sess->securityAuthKeyLen
+			) != SNMPERR_SUCCESS
 		) {
-			fprintf(stderr,
+			upsdebugx(0, "WARNING: %s: "
 				"Error generating Ku from "
-				"authentication pass phrase\n");
+				"authentication pass phrase",
+				__func__);
 			return 0;
 		}
 
@@ -824,9 +904,9 @@ static int init_session(struct snmp_session * snmp_sess, nutscan_snmp_t * sec)
 #else
 			{
 #endif
-				fprintf(stderr,
-					"Bad SNMPv3 privProtocol: %s\n",
-					sec->privProtocol);
+				upsdebugx(0, "WARNING: %s: "
+					"Bad SNMPv3 privProtocol: %s",
+					__func__, sec->privProtocol);
 				return 0;
 			}
 		}
@@ -847,21 +927,23 @@ static int init_session(struct snmp_session * snmp_sess, nutscan_snmp_t * sec)
 #if (defined HAVE_PRAGMA_GCC_DIAGNOSTIC_PUSH_POP) && ( (defined HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_TYPE_LIMITS) || (defined HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_TAUTOLOGICAL_CONSTANT_OUT_OF_RANGE_COMPARE) )
 # pragma GCC diagnostic pop
 #endif
-			fprintf(stderr, "Bad SNMPv3 securityAuthProtoLen: %" PRIuSIZE,
-				snmp_sess->securityAuthProtoLen);
+			upsdebugx(0, "WARNING: %s: Bad SNMPv3 securityAuthProtoLen: %" PRIuSIZE,
+				__func__, snmp_sess->securityAuthProtoLen);
 			return 0;
 		}
-		if ((*nut_generate_Ku)(snmp_sess->securityAuthProto,
-					(u_int)snmp_sess->securityAuthProtoLen,
-					(unsigned char *) sec->privPassword,
-					strlen(sec->privPassword),
-					snmp_sess->securityPrivKey,
-					&snmp_sess->securityPrivKeyLen)
-					!= SNMPERR_SUCCESS
+		if ((*nut_generate_Ku)(
+			snmp_sess->securityAuthProto,
+			(u_int)snmp_sess->securityAuthProtoLen,
+			(unsigned char *) sec->privPassword,
+			strlen(sec->privPassword),
+			snmp_sess->securityPrivKey,
+			&snmp_sess->securityPrivKeyLen
+			) != SNMPERR_SUCCESS
 		) {
-			fprintf(stderr,
+			upsdebugx(0, "WARNING: %s: "
 				"Error generating Ku from "
-				"private pass phrase\n");
+				"private pass phrase",
+				__func__);
 			return 0;
 		}
 
@@ -870,7 +952,17 @@ static int init_session(struct snmp_session * snmp_sess, nutscan_snmp_t * sec)
 	return 1;
 }
 
-static void * try_SysOID(void * arg)
+static void * wrap_nut_snmp_sess_open(struct snmp_session *session)
+{
+	/* Open the session */
+	return (*nut_snmp_sess_open)(session); /* establish the session */
+}
+
+/* Performs a (parallel-able) SNMP protocol scan of one remote host.
+ * Returns NULL, updates global dev_ret when a scan is successful.
+ * FREES the caller's copy of "sec" and "peername" in it, if applicable.
+ */
+static void * try_SysOID_thready(void * arg)
 {
 	struct snmp_session snmp_sess;
 	void * handle;
@@ -895,7 +987,7 @@ static void * try_SysOID(void * arg)
 	snmp_sess.timeout = (long)g_usec_timeout;
 
 	/* Open the session */
-	handle = (*nut_snmp_sess_open)(&snmp_sess); /* establish the session */
+	handle = wrap_nut_snmp_sess_open(&snmp_sess); /* establish the session */
 	if (handle == NULL) {
 		upsdebugx(2,
 			"Failed to open SNMP session for %s",
@@ -916,15 +1008,14 @@ static void * try_SysOID(void * arg)
 	pdu = (*nut_snmp_pdu_create)(SNMP_MSG_GET);
 
 	if (pdu == NULL) {
-		fprintf(stderr, "Not enough memory\n");
+		upsdebugx(0, "%s: Memory allocation error", __func__);
 		(*nut_snmp_sess_close)(handle);
 		goto try_SysOID_free;
 	}
 
 	(*nut_snmp_add_null_var)(pdu, name, name_len);
 
-	(*nut_snmp_sess_synch_response)(handle,
-			pdu, &response);
+	(*nut_snmp_sess_synch_response)(handle, pdu, &response);
 
 	if (response) {
 		sec->handle = handle;
@@ -933,8 +1024,8 @@ static void * try_SysOID(void * arg)
 		/* SysOID is supposed to give the required MIB. */
 
 		/* Check if the received OID match with a known sysOID */
-		if (response->variables != NULL &&
-				response->variables->val.objid != NULL
+		if (response->variables != NULL
+		 && response->variables->val.objid != NULL
 		) {
 			while (snmp_device_table[index].mib != NULL) {
 				if (snmp_device_table[index].sysoid == NULL) {
@@ -1001,47 +1092,105 @@ try_SysOID_free:
 	return NULL;
 }
 
-nutscan_device_t * nutscan_scan_snmp(const char * start_ip, const char * stop_ip,
-                                     useconds_t usec_timeout, nutscan_snmp_t * sec)
+static void init_snmp_once(void)
+{
+	/* Initialize the SNMP library */
+	if (!nut_initialized_snmp) {
+		(*nut_init_snmp)("nut-scanner");
+		nut_initialized_snmp = 1;
+	}
+}
+
+nutscan_device_t * nutscan_scan_snmp(
+	const char * start_ip, const char * stop_ip,
+	useconds_t usec_timeout, nutscan_snmp_t * sec)
+{
+	nutscan_device_t	*ndret;
+	nutscan_ip_range_list_t irl;
+
+	nutscan_init_ip_ranges(&irl);
+	nutscan_add_ip_range(&irl, (char *)start_ip, (char *)stop_ip);
+
+	ndret = nutscan_scan_ip_range_snmp(&irl, usec_timeout, sec);
+
+	/* Avoid nuking caller's strings here */
+	irl.ip_ranges->start_ip = NULL;
+	irl.ip_ranges->end_ip = NULL;
+	nutscan_free_ip_ranges(&irl);
+
+	return ndret;
+}
+
+nutscan_device_t * nutscan_scan_ip_range_snmp(
+	nutscan_ip_range_list_t * irl,
+	useconds_t usec_timeout, nutscan_snmp_t * sec)
 {
 	bool_t pass = TRUE; /* Track that we may spawn a scanning thread */
 	nutscan_device_t * result;
 	nutscan_snmp_t * tmp_sec;
-	nutscan_ip_iter_t ip;
+	nutscan_ip_range_list_iter_t ip;
 	char * ip_str = NULL;
+
 #ifdef HAVE_PTHREAD
-# ifdef HAVE_SEMAPHORE
+# if (defined HAVE_SEMAPHORE_UNNAMED) || (defined HAVE_SEMAPHORE_NAMED)
 	sem_t * semaphore = nutscan_semaphore();
+#  if (defined HAVE_SEMAPHORE_UNNAMED)
 	sem_t   semaphore_scantype_inst;
 	sem_t * semaphore_scantype = &semaphore_scantype_inst;
-# endif /* HAVE_SEMAPHORE */
-
-# ifdef WIN32
-	WSADATA WSAdata;
-	WSAStartup(2,&WSAdata);
-	atexit((void(*)(void))WSACleanup);
-# endif
-
+#  elif (defined HAVE_SEMAPHORE_NAMED)
+	sem_t * semaphore_scantype = NULL;
+#  endif
+# endif /* HAVE_SEMAPHORE_UNNAMED || HAVE_SEMAPHORE_NAMED */
 	pthread_t thread;
 	nutscan_thread_t * thread_array = NULL;
 	size_t thread_count = 0, i;
-# if (defined HAVE_PTHREAD_TRYJOIN) || (defined HAVE_SEMAPHORE)
+# if (defined HAVE_PTHREAD_TRYJOIN) || (defined HAVE_SEMAPHORE_UNNAMED) || (defined HAVE_SEMAPHORE_NAMED)
 	size_t  max_threads_scantype = max_threads_netsnmp;
 # endif
 
 	pthread_mutex_init(&dev_mutex, NULL);
 
-# ifdef HAVE_SEMAPHORE
+# if (defined HAVE_SEMAPHORE_UNNAMED) || (defined HAVE_SEMAPHORE_NAMED)
 	if (max_threads_scantype > 0) {
+#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_UNREACHABLE_CODE
+#pragma GCC diagnostic push
+#endif
+#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_UNREACHABLE_CODE
+#pragma GCC diagnostic ignored "-Wunreachable-code"
+#endif
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunreachable-code"
+#endif
+		/* Different platforms, different sizes, none fits all... */
 		if (SIZE_MAX > UINT_MAX && max_threads_scantype > UINT_MAX) {
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif
+#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_UNREACHABLE_CODE
+#pragma GCC diagnostic pop
+#endif
 			upsdebugx(1,
-				"WARNING: %s: Limiting max_threads_scantype to range acceptable for sem_init()",
+				"WARNING: %s: Limiting max_threads_scantype to range acceptable for " REPORT_SEM_INIT_METHOD "()",
 				__func__);
 			max_threads_scantype = UINT_MAX - 1;
 		}
-		sem_init(semaphore_scantype, 0, (unsigned int)max_threads_scantype);
+
+		upsdebugx(4, "%s: " REPORT_SEM_INIT_METHOD "() for %" PRIuSIZE " threads", __func__, max_threads_scantype);
+#  if (defined HAVE_SEMAPHORE_UNNAMED)
+		if (sem_init(semaphore_scantype, 0, (unsigned int)max_threads_scantype)) {
+			upsdebug_with_errno(4, "%s: " REPORT_SEM_INIT_METHOD "() failed", __func__);
+			max_threads_scantype = 0;
+		}
+#  elif (defined HAVE_SEMAPHORE_NAMED)
+		if (SEM_FAILED == (semaphore_scantype = sem_open(SEMNAME_SNMP, O_CREAT, 0644, (unsigned int)max_threads_scantype))) {
+			upsdebug_with_errno(4, "%s: " REPORT_SEM_INIT_METHOD "() failed", __func__);
+			semaphore_scantype = NULL;
+			max_threads_scantype = 0;
+		}
+#  endif
 	}
-# endif /* HAVE_SEMAPHORE */
+# endif /* HAVE_SEMAPHORE_UNNAMED || HAVE_SEMAPHORE_NAMED */
 
 #endif /* HAVE_PTHREAD */
 
@@ -1049,18 +1198,35 @@ nutscan_device_t * nutscan_scan_snmp(const char * start_ip, const char * stop_ip
 		return NULL;
 	}
 
+	if (irl == NULL || irl->ip_ranges == NULL) {
+		return NULL;
+	}
+
+	if (!irl->ip_ranges->start_ip) {
+		upsdebugx(1, "%s: no starting IP address specified", __func__);
+	} else if (irl->ip_ranges_count == 1
+		&& (irl->ip_ranges->start_ip == irl->ip_ranges->end_ip
+		    || !strcmp(irl->ip_ranges->start_ip, irl->ip_ranges->end_ip)
+	)) {
+		upsdebugx(1, "%s: Scanning SNMP for single IP address: %s",
+			__func__, irl->ip_ranges->start_ip);
+	} else {
+		upsdebugx(1, "%s: Scanning SNMP for IP address range(s): %s",
+			__func__, nutscan_stringify_ip_ranges(irl));
+	}
+
 	g_usec_timeout = usec_timeout;
 
-	/* Force numeric OIDs resolution (ie, do not resolve to textual names)
+	/* Force numeric OIDs resolution (i.e., do not resolve to textual names)
 	 * This is mostly for the convenience of debug output */
 	if (nut_snmp_out_toggle_options("n") != NULL) {
 		upsdebugx(1, "Failed to enable numeric OIDs resolution");
 	}
 
 	/* Initialize the SNMP library */
-	(*nut_init_snmp)("nut-scanner");
+	init_snmp_once();
 
-	ip_str = nutscan_ip_iter_init(&ip, start_ip, stop_ip);
+	ip_str = nutscan_ip_ranges_iter_init(&ip, irl);
 
 	while (ip_str != NULL) {
 #ifdef HAVE_PTHREAD
@@ -1071,7 +1237,7 @@ nutscan_device_t * nutscan_scan_snmp(const char * start_ip, const char * stop_ip
 		 * for below in pthread_join()...
 		 */
 
-# ifdef HAVE_SEMAPHORE
+# if (defined HAVE_SEMAPHORE_UNNAMED) || (defined HAVE_SEMAPHORE_NAMED)
 		/* Just wait for someone to free a semaphored slot,
 		 * if none are available, and then/otherwise grab one
 		 */
@@ -1083,8 +1249,22 @@ nutscan_device_t * nutscan_scan_snmp(const char * start_ip, const char * stop_ip
 			sem_wait(semaphore);
 			pass = TRUE;
 		} else {
-			pass = ((max_threads_scantype == 0 || sem_trywait(semaphore_scantype) == 0) &&
-			        sem_trywait(semaphore) == 0);
+			/* If successful (the lock was acquired),
+			 * sem_wait() and sem_trywait() will return 0.
+			 * Otherwise, -1 is returned and errno is set,
+			 * and the state of the semaphore is unchanged.
+			 */
+			int	stwST = sem_trywait(semaphore_scantype);
+			int	stwS  = sem_trywait(semaphore);
+			pass = ((max_threads_scantype == 0 || stwST == 0) && stwS == 0);
+			upsdebugx(4, "%s: max_threads_scantype=%" PRIuSIZE
+				" curr_threads=%" PRIuSIZE
+				" thread_count=%" PRIuSIZE
+				" stwST=%d stwS=%d pass=%d",
+				__func__, max_threads_scantype,
+				curr_threads, thread_count,
+				stwST, stwS, pass
+			);
 		}
 # else
 #  ifdef HAVE_PTHREAD_TRYJOIN
@@ -1107,6 +1287,7 @@ nutscan_device_t * nutscan_scan_snmp(const char * start_ip, const char * stop_ip
 				"(launched overall: %" PRIuSIZE "), "
 				"waiting until some would finish",
 				__func__, curr_threads, thread_count);
+
 			while (curr_threads >= max_threads
 			   || (curr_threads >= max_threads_scantype && max_threads_scantype > 0)
 			) {
@@ -1116,7 +1297,7 @@ nutscan_device_t * nutscan_scan_snmp(const char * start_ip, const char * stop_ip
 					if (!thread_array[i].active) continue;
 
 					pthread_mutex_lock(&threadcount_mutex);
-					upsdebugx(3, "%s: Trying to join thread #%i...", __func__, i);
+					upsdebugx(3, "%s: Trying to join thread #%" PRIuSIZE "...", __func__, i);
 					ret = pthread_tryjoin_np(thread_array[i].thread, NULL);
 					switch (ret) {
 						case ESRCH:     /* No thread with the ID thread could be found - already "joined"? */
@@ -1155,19 +1336,25 @@ nutscan_device_t * nutscan_scan_snmp(const char * start_ip, const char * stop_ip
 			}
 			upsdebugx(2, "%s: proceeding with scan", __func__);
 		}
+
 		/* NOTE: No change to default "pass" in this ifdef:
 		 * if we got to this line, we have a slot to use */
 #  endif /* HAVE_PTHREAD_TRYJOIN */
-# endif  /* HAVE_SEMAPHORE */
+# endif  /* HAVE_SEMAPHORE_UNNAMED || HAVE_SEMAPHORE_NAMED */
 #endif   /* HAVE_PTHREAD */
 
 		if (pass) {
-			tmp_sec = malloc(sizeof(nutscan_snmp_t));
+			tmp_sec = (nutscan_snmp_t*)malloc(sizeof(nutscan_snmp_t));
+			if (tmp_sec == NULL) {
+				upsdebugx(0, "%s: Memory allocation error", __func__);
+				break;
+			}
+
 			memcpy(tmp_sec, sec, sizeof(nutscan_snmp_t));
 			tmp_sec->peername = ip_str;
 
 #ifdef HAVE_PTHREAD
-			if (pthread_create(&thread, NULL, try_SysOID, (void*)tmp_sec) == 0) {
+			if (pthread_create(&thread, NULL, try_SysOID_thready, (void*)tmp_sec) == 0) {
 				nutscan_thread_t	*new_thread_array;
 # ifdef HAVE_PTHREAD_TRYJOIN
 				pthread_mutex_lock(&threadcount_mutex);
@@ -1175,10 +1362,13 @@ nutscan_device_t * nutscan_scan_snmp(const char * start_ip, const char * stop_ip
 # endif /* HAVE_PTHREAD_TRYJOIN */
 
 				thread_count++;
-				new_thread_array = realloc(thread_array,
+				new_thread_array = (nutscan_thread_t*)realloc(thread_array,
 					thread_count * sizeof(nutscan_thread_t));
 				if (new_thread_array == NULL) {
 					upsdebugx(1, "%s: Failed to realloc thread array", __func__);
+# ifdef HAVE_PTHREAD_TRYJOIN
+					pthread_mutex_unlock(&threadcount_mutex);
+# endif /* HAVE_PTHREAD_TRYJOIN */
 					break;
 				}
 				else {
@@ -1191,20 +1381,26 @@ nutscan_device_t * nutscan_scan_snmp(const char * start_ip, const char * stop_ip
 				pthread_mutex_unlock(&threadcount_mutex);
 # endif /* HAVE_PTHREAD_TRYJOIN */
 			}
-#else   /* not HAVE_PTHREAD */
-			try_SysOID((void *)tmp_sec);
+#else   /* if not HAVE_PTHREAD */
+			try_SysOID_thready(tmp_sec);
 #endif  /* if HAVE_PTHREAD */
-/*			free(ip_str); */ /* Do not free() here - seems to cause a double-free instead */
-			ip_str = nutscan_ip_iter_inc(&ip);
-/*			free(tmp_sec); */
+
+			/* Prepare the next iteration; note that
+			 * try_SysOID_thready()
+			 * takes care of freeing "tmp_sec" and its
+			 * reference (NOT strdup!) to "ip_str" as
+			 * peername.
+			 */
+			ip_str = nutscan_ip_ranges_iter_inc(&ip);
 		} else { /* if not pass -- all slots busy */
 #ifdef HAVE_PTHREAD
-# ifdef HAVE_SEMAPHORE
+# if (defined HAVE_SEMAPHORE_UNNAMED) || (defined HAVE_SEMAPHORE_NAMED)
 			/* Wait for all current scans to complete */
 			if (thread_array != NULL) {
-				upsdebugx (2, "%s: Running too many scanning threads, "
+				upsdebugx (2, "%s: Running too many scanning threads (%"
+					PRIuSIZE "), "
 					"waiting until older ones would finish",
-					__func__);
+					__func__, thread_count);
 				for (i = 0; i < thread_count ; i++) {
 					int ret;
 					if (!thread_array[i].active) {
@@ -1233,9 +1429,9 @@ nutscan_device_t * nutscan_scan_snmp(const char * start_ip, const char * stop_ip
 			}
 # else
 #  ifdef HAVE_PTHREAD_TRYJOIN
-		/* TODO: Move the wait-loop for TRYJOIN here? */
+			/* TODO: Move the wait-loop for TRYJOIN here? */
 #  endif /* HAVE_PTHREAD_TRYJOIN */
-# endif  /* HAVE_SEMAPHORE */
+# endif  /* HAVE_SEMAPHORE_UNNAMED || HAVE_SEMAPHORE_NAMED */
 #endif   /* HAVE_PTHREAD */
 		} /* if: could we "pass" or not? */
 	} /* while */
@@ -1254,7 +1450,7 @@ nutscan_device_t * nutscan_scan_snmp(const char * start_ip, const char * stop_ip
 					__func__, ret);
 			}
 			thread_array[i].active = FALSE;
-# ifdef HAVE_SEMAPHORE
+# if (defined HAVE_SEMAPHORE_UNNAMED) || (defined HAVE_SEMAPHORE_NAMED)
 			sem_post(semaphore);
 			if (max_threads_scantype > 0)
 				sem_post(semaphore_scantype);
@@ -1271,17 +1467,26 @@ nutscan_device_t * nutscan_scan_snmp(const char * start_ip, const char * stop_ip
 			}
 			pthread_mutex_unlock(&threadcount_mutex);
 #  endif /* HAVE_PTHREAD_TRYJOIN */
-# endif /* HAVE_SEMAPHORE */
+# endif /* HAVE_SEMAPHORE_UNNAMED || HAVE_SEMAPHORE_NAMED */
 		}
 		free(thread_array);
 		upsdebugx(2, "%s: all threads freed", __func__);
 	}
 	pthread_mutex_destroy(&dev_mutex);
 
-# ifdef HAVE_SEMAPHORE
-	if (max_threads_scantype > 0)
+# if (defined HAVE_SEMAPHORE_UNNAMED) || (defined HAVE_SEMAPHORE_NAMED)
+	if (max_threads_scantype > 0) {
+#  if (defined HAVE_SEMAPHORE_UNNAMED)
 		sem_destroy(semaphore_scantype);
-# endif /* HAVE_SEMAPHORE */
+#  elif (defined HAVE_SEMAPHORE_NAMED)
+		if (semaphore_scantype) {
+			sem_unlink(SEMNAME_SNMP);
+			sem_close(semaphore_scantype);
+			semaphore_scantype = NULL;
+		}
+#  endif
+	}
+# endif /* HAVE_SEMAPHORE_UNNAMED || HAVE_SEMAPHORE_NAMED */
 #endif /* HAVE_PTHREAD */
 
 	result = nutscan_rewind_device(dev_ret);
@@ -1292,14 +1497,32 @@ nutscan_device_t * nutscan_scan_snmp(const char * start_ip, const char * stop_ip
 #else /* not WITH_SNMP */
 
 /* stub function */
-nutscan_device_t * nutscan_scan_snmp(const char * start_ip, const char * stop_ip,
-                                     useconds_t usec_timeout, nutscan_snmp_t * sec)
+nutscan_device_t * nutscan_scan_snmp(
+	const char * start_ip, const char * stop_ip,
+	useconds_t usec_timeout, nutscan_snmp_t * sec)
 {
 	NUT_UNUSED_VARIABLE(start_ip);
 	NUT_UNUSED_VARIABLE(stop_ip);
 	NUT_UNUSED_VARIABLE(usec_timeout);
 	NUT_UNUSED_VARIABLE(sec);
+
 	return NULL;
 }
 
+/* stub function */
+nutscan_device_t * nutscan_scan_ip_range_snmp(
+	nutscan_ip_range_list_t * irl,
+	useconds_t usec_timeout, nutscan_snmp_t * sec)
+{
+	NUT_UNUSED_VARIABLE(irl);
+	NUT_UNUSED_VARIABLE(usec_timeout);
+	NUT_UNUSED_VARIABLE(sec);
+
+	return NULL;
+}
+
+int nutscan_unload_snmp_library(void)
+{
+	return 0;
+}
 #endif /* WITH_SNMP */

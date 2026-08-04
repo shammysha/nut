@@ -25,7 +25,7 @@
 #include "nutdrv_qx.h"
 #include "nutdrv_qx_voltronic.h"
 
-#define VOLTRONIC_VERSION "Voltronic 0.08"
+#define VOLTRONIC_VERSION "Voltronic 0.14"
 
 /* Support functions */
 static int	voltronic_claim(void);
@@ -1009,7 +1009,7 @@ static item_t	voltronic_qx2nut[] = {
 	{ "input.voltage.nominal",	0,	NULL,	"QMD\r",	"",	48,	'(',	"",	32,	34,	"%.1f",	QX_FLAG_STATIC,	NULL,	NULL,	NULL },
 	{ "output.voltage.nominal",	0,	NULL,	"QMD\r",	"",	48,	'(',	"",	36,	38,	"%.1f",	QX_FLAG_STATIC,	NULL,	NULL,	NULL },	/* redundant with value from QRI */
 /*	{ "battery_number",		ST_FLAG_RW,	voltronic_r_batt_numb,	"QMD\r",	"",	48,	'(',	"",	40,	41,	"%d",	QX_FLAG_SEMI_STATIC | QX_FLAG_RANGE | QX_FLAG_NONUT,	NULL,	NULL,	voltronic_batt_numb },	*//* redundant with value from QBV */
-/*	{ "battery.voltage.nominal",	0,	NULL,	"QMD\r",	"",	48,	'(',	"",	43,	46,	"%.1f",	QX_FLAG_STATIC,	NULL,	NULL,	NULL },	*//* as *per battery* vs *per pack* reported by QRI */
+/*	{ "battery.voltage.nominal",	0,	NULL,	"QMD\r",	"",	48,	'(',	"",	43,	46,	"%.1f",	QX_FLAG_STATIC,	NULL,	NULL,	NULL },	*//* as *per battery* vs. *per pack* reported by QRI */
 
 	/* Query UPS for ratings
 	 * > [F\r]
@@ -1128,13 +1128,21 @@ static item_t	voltronic_qx2nut[] = {
 	 * < [(026.5 02 01 068 255\r]
 	 *    012345678901234567890
 	 *    0         1         2
+	 *
+	 * NOTE: PowerWalker VFI 1500 CG PF1 as of
+	 * https://github.com/networkupstools/nut/issues/2765
+	 * reported a longer last component, so we do not expect
+	 * an exact ending location here, just "to end of reply":
+	 * < [(041.0 03 01 100 00037\r]
+	 *    01234567890123456789012
+	 *    0         1         2
 	 */
 
 	{ "battery.voltage",	0,		NULL,			"QBV\r",	"",	21,	'(',	"",	1,	5,	"%.2f",	0,	NULL,	NULL,	qx_multiply_battvolt },
 	{ "battery_number",	ST_FLAG_RW,	voltronic_r_batt_numb,	"QBV\r",	"",	21,	'(',	"",	7,	9,	"%d",	QX_FLAG_SEMI_STATIC | QX_FLAG_RANGE | QX_FLAG_NONUT,	NULL,	NULL,	voltronic_batt_numb },	/* Number of batteries that make a pack */
 	{ "battery.packs",	ST_FLAG_RW,	voltronic_r_batt_packs,	"QBV\r",	"",	21,	'(',	"",	10,	11,	"%.0f",	QX_FLAG_SEMI_STATIC | QX_FLAG_RANGE,	NULL,	NULL,	NULL },	/* Number of battery packs in parallel */
 	{ "battery.charge",	0,		NULL,			"QBV\r",	"",	21,	'(',	"",	13,	15,	"%.0f",	0,	NULL,	NULL,	NULL },
-	{ "battery.runtime",	0,		NULL,			"QBV\r",	"",	21,	'(',	"",	17,	19,	"%.0f",	0,	NULL,	NULL,	voltronic_batt_runtime },
+	{ "battery.runtime",	0,		NULL,			"QBV\r",	"",	21,	'(',	"",	17,	0,	"%.0f",	0,	NULL,	NULL,	voltronic_batt_runtime },
 
 	/* Query UPS for last seen min/max load level
 	 * > [QLDL\r]
@@ -1677,40 +1685,61 @@ static testing_t	voltronic_testing[] = {
 /* This function allows the subdriver to "claim" a device: return 1 if the device is supported by this subdriver, else 0. */
 static int	voltronic_claim(void)
 {
+	int	query_result;
 
 	/* We need at least QGS and QPI to run this subdriver */
 
 	item_t	*item = find_nut_info("input.voltage", 0, 0);
 
-	/* Don't know what happened */
-	if (!item)
+	/* Don't know what happened - should have looked up in the mapping table here! */
+	if (!item) {
+		upsdebug_with_errno(4, "%s: did not find 'input.voltage' in mapping table", __func__);
 		return 0;
+	}
 
 	/* No reply/Unable to get value */
-	if (qx_process(item, NULL))
-		return 0;
+	if ((query_result = qx_process(item, NULL))) {
+		upsdebug_with_errno(4, "%s: failed (%d) to get 'input.voltage'", __func__, query_result);
+
+		if (errno == ETIMEDOUT) {
+			upsdebugx(2, "%s: Sometimes the device is laggy, and we could have posted many queries and the buffer is full of replies to them (or it is still producing the answers); try to sleep, flush it and ask again", __func__);
+			usleep(5000000);	/* arbitrary 5s delay for the device to maybe produce answers to earlier voltage requests */
+			upsdebugx(2, "%s: Retry the query now, buffers will be flushed then", __func__);
+			query_result = qx_process(item, NULL);
+		}
+
+		if (query_result) {
+			/* Not a known timeout/zero-read initially, or still a bad response */
+			return 0;
+		}
+	}
 
 	/* Unable to process value */
-	if (ups_infoval_set(item) != 1)
+	if ((query_result = ups_infoval_set(item)) != 1) {
+		upsdebug_with_errno(4, "%s: failed (%d) to set infoval for 'input.voltage'", __func__, query_result);
 		return 0;
+	}
 
 	/* UPS Protocol */
 	item = find_nut_info("ups.firmware.aux", 0, 0);
 
 	/* Don't know what happened */
 	if (!item) {
+		upsdebug_with_errno(4, "%s: did not find 'ups.firmware.aux' in mapping table", __func__);
 		dstate_delinfo("input.voltage");
 		return 0;
 	}
 
 	/* No reply/Unable to get value */
-	if (qx_process(item, NULL)) {
+	if ((query_result = qx_process(item, NULL))) {
+		upsdebug_with_errno(4, "%s: failed (%d) to get 'ups.firmware.aux'", __func__, query_result);
 		dstate_delinfo("input.voltage");
 		return 0;
 	}
 
 	/* Unable to process value/Protocol out of range */
-	if (ups_infoval_set(item) != 1) {
+	if ((query_result = ups_infoval_set(item)) != 1) {
+		upsdebug_with_errno(4, "%s: failed (%d) to set infoval for 'ups.firmware.aux'", __func__, query_result);
 		dstate_delinfo("input.voltage");
 		return 0;
 	}
@@ -1855,6 +1884,8 @@ static int	voltronic_process_setvar(item_t *item, char *value, const size_t valu
 {
 	double	val;
 
+	/* upsdebug_SET_STARTING(item->info_type, value); */
+
 	if (!strlen(value)) {
 		upsdebugx(2, "%s: value not given for %s", __func__, item->info_type);
 		return -1;
@@ -1921,19 +1952,7 @@ static int	voltronic_process_setvar(item_t *item, char *value, const size_t valu
 
 	}
 
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic push
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_SECURITY
-#pragma GCC diagnostic ignored "-Wformat-security"
-#endif
-	snprintf(value, valuelen, item->command, val);
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic pop
-#endif
+	snprintf_dynamic(value, valuelen, item->command, "%f", val);
 
 	return 0;
 }
@@ -1942,6 +1961,8 @@ static int	voltronic_process_setvar(item_t *item, char *value, const size_t valu
 static int	voltronic_process_command(item_t *item, char *value, const size_t valuelen)
 {
 	char	buf[SMALLBUF] = "";
+
+	/* upsdebug_INSTCMD_STARTING(item->info_type, value); */
 
 	if (!strcasecmp(item->info_type, "shutdown.return")) {
 
@@ -2064,24 +2085,13 @@ static int	voltronic_process_command(item_t *item, char *value, const size_t val
 
 	} else {
 
-		/* Don't know what happened */
+		/* Don't know what happened: unknown entry for pre-processing? */
+		/* upslog_INSTCMD_UNKNOWN(item->info_type, value); */
 		return -1;
 
 	}
 
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic push
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_SECURITY
-#pragma GCC diagnostic ignored "-Wformat-security"
-#endif
-	snprintf(value, valuelen, item->command, buf);
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic pop
-#endif
+	snprintf_dynamic(value, valuelen, item->command, "%s", buf);
 
 	return 0;
 }
@@ -2396,19 +2406,7 @@ static int	voltronic_capability(item_t *item, char *value, const size_t valuelen
 	if (!val)
 		return -1;
 
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic push
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_SECURITY
-#pragma GCC diagnostic ignored "-Wformat-security"
-#endif
-	snprintf(value, valuelen, item->dfl, val);
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic pop
-#endif
+	snprintf_dynamic(value, valuelen, item->dfl, "%s", val);
 
 	/* This item doesn't have a NUT var and we were not asked by the user to change its value */
 	if ((item->qxflags & QX_FLAG_NONUT) && !getval(item->info_type))
@@ -2429,27 +2427,15 @@ static int	voltronic_capability(item_t *item, char *value, const size_t valuelen
 /* *SETVAR* Set UPS capability options */
 static int	voltronic_capability_set(item_t *item, char *value, const size_t valuelen)
 {
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic push
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_SECURITY
-#pragma GCC diagnostic ignored "-Wformat-security"
-#endif
 	if (!strcasecmp(value, "yes")) {
-		snprintf(value, valuelen, item->command, "E");
+		snprintf_dynamic(value, valuelen, item->command, "%s", "E");
 		return 0;
 	}
 
 	if (!strcasecmp(value, "no")) {
-		snprintf(value, valuelen, item->command, "D");
+		snprintf_dynamic(value, valuelen, item->command, "%s", "D");
 		return 0;
 	}
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic pop
-#endif
 
 	/* At this point value should have been already checked against enum so this shouldn't happen.. however.. */
 	upslogx(LOG_ERR, "%s: given value [%s] is not acceptable. Enter either 'yes' or 'no'.", item->info_type, value);
@@ -2502,27 +2488,15 @@ static int	voltronic_capability_set_nonut(item_t *item, char *value, const size_
 		return -1;
 	}
 
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic push
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_SECURITY
-#pragma GCC diagnostic ignored "-Wformat-security"
-#endif
 	if (!strcasecmp(value, "disabled")) {
-		snprintf(value, valuelen, item->command, "D");
+		snprintf_dynamic(value, valuelen, item->command, "%s", "D");
 	} else if (!strcasecmp(value, "enabled")) {
-		snprintf(value, valuelen, item->command, "E");
+		snprintf_dynamic(value, valuelen, item->command, "%s", "E");
 	} else {
 		/* At this point value should have been already checked against enum so this shouldn't happen.. however.. */
 		upslogx(LOG_ERR, "%s: [%s] is not within acceptable values [enabled/disabled]", item->info_type, value);
 		return -1;
 	}
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic pop
-#endif
 
 	return 0;
 }
@@ -2574,19 +2548,7 @@ static int	voltronic_eco_volt(item_t *item, char *value, const size_t valuelen)
 		return -1;
 	}
 
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic push
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_SECURITY
-#pragma GCC diagnostic ignored "-Wformat-security"
-#endif
-	snprintf(value, valuelen, item->dfl, strtod(item->value, NULL));
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic pop
-#endif
+	snprintf_dynamic(value, valuelen, item->dfl, "%f", strtod(item->value, NULL));
 
 	outvoltnom = dstate_getinfo("output.voltage.nominal");
 
@@ -2752,19 +2714,7 @@ static int	voltronic_eco_freq(item_t *item, char *value, const size_t valuelen)
 		return -1;
 	}
 
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic push
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_SECURITY
-#pragma GCC diagnostic ignored "-Wformat-security"
-#endif
-	snprintf(value, valuelen, item->dfl, strtod(item->value, NULL));
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic pop
-#endif
+	snprintf_dynamic(value, valuelen, item->dfl, "%f", strtod(item->value, NULL));
 
 	/* Unskip input.transfer.{high,low} setvar */
 	unskip = find_nut_info(item->info_type, QX_FLAG_SETVAR, 0);
@@ -2812,19 +2762,7 @@ static int	voltronic_bypass(item_t *item, char *value, const size_t valuelen)
 
 	}
 
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic push
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_SECURITY
-#pragma GCC diagnostic ignored "-Wformat-security"
-#endif
-	snprintf(value, valuelen, item->dfl, val);
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic pop
-#endif
+	snprintf_dynamic(value, valuelen, item->dfl, "%f", val);
 
 	/* No user-provided value to change.. */
 	if (!getval(item->info_type))
@@ -2861,19 +2799,7 @@ static int	voltronic_batt_numb(item_t *item, char *value, const size_t valuelen)
 		return -1;
 	}
 
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic push
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_SECURITY
-#pragma GCC diagnostic ignored "-Wformat-security"
-#endif
-	snprintf(value, valuelen, item->dfl, (int)battery_number);
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic pop
-#endif
+	snprintf_dynamic(value, valuelen, item->dfl, "%d", (int)battery_number);
 
 	/* No user-provided value to change.. */
 	if (!getval(item->info_type))
@@ -2904,19 +2830,7 @@ static int	voltronic_batt_runtime(item_t *item, char *value, const size_t valuel
 	/* Battery runtime is reported by the UPS in minutes, NUT expects seconds */
 	runtime = strtod(item->value, NULL) * 60;
 
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic push
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_SECURITY
-#pragma GCC diagnostic ignored "-Wformat-security"
-#endif
-	snprintf(value, valuelen, item->dfl, runtime);
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic pop
-#endif
+	snprintf_dynamic(value, valuelen, item->dfl, "%f", runtime);
 
 	return 0;
 }
@@ -2976,24 +2890,12 @@ static int	voltronic_fault(item_t *item, char *value, const size_t valuelen)
 {
 	long	protocol = strtol(dstate_getinfo("ups.firmware.aux")+1, NULL, 10);
 
-	char	alarm[LARGEBUF]; /* can sprintf() SMALLBUF plus markup into here */
+	char	alarm[LARGEBUF]; /* can snprintf()/strncpy() SMALLBUF plus markup into here */
 
 	upslogx(LOG_INFO, "Checking for faults..");
 
 	if (!strcasecmp(item->value, "OK")) {
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic push
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_SECURITY
-#pragma GCC diagnostic ignored "-Wformat-security"
-#endif
-		snprintf(value, valuelen, item->dfl, "No fault found");
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic pop
-#endif
+		snprintf_dynamic(value, valuelen, item->dfl, "%s", "No fault found");
 		upslogx(LOG_INFO, "%s", value);
 		item->qxflags |= QX_FLAG_SKIP;
 		return 0;
@@ -3016,98 +2918,98 @@ static int	voltronic_fault(item_t *item, char *value, const size_t valuelen)
 			{
 			case 1:
 
-				strcpy(alarm, "Fan failure.");
+				strncpy(alarm, "Fan failure.", sizeof(alarm));
 				break;
 
 			case 2:
 
-				strcpy(alarm, "Over temperature fault.");
+				strncpy(alarm, "Over temperature fault.", sizeof(alarm));
 				break;
 
 			case 3:
 
-				strcpy(alarm, "Battery voltage is too high.");
+				strncpy(alarm, "Battery voltage is too high.", sizeof(alarm));
 				break;
 
 			case 4:
 
-				strcpy(alarm, "Battery voltage too low.");
+				strncpy(alarm, "Battery voltage too low.", sizeof(alarm));
 				break;
 
 			case 5:
 
-				strcpy(alarm, "Inverter relay short-circuited.");
+				strncpy(alarm, "Inverter relay short-circuited.", sizeof(alarm));
 				break;
 
 			case 6:
 
-				strcpy(alarm, "Inverter voltage over maximum value.");
+				strncpy(alarm, "Inverter voltage over maximum value.", sizeof(alarm));
 				break;
 
 			case 7:
 
-				strcpy(alarm, "Overload fault.");
+				strncpy(alarm, "Overload fault.", sizeof(alarm));
 				update_status("OVER");
 				break;
 
 			case 8:
 
-				strcpy(alarm, "Bus voltage exceeds its upper limit.");
+				strncpy(alarm, "Bus voltage exceeds its upper limit.", sizeof(alarm));
 				break;
 
 			case 9:
 
-				strcpy(alarm, "Bus soft start fail.");
+				strncpy(alarm, "Bus soft start fail.", sizeof(alarm));
 				break;
 
 			case 10:
 
-				strcpy(alarm, "Unknown fault [Fault code: 10]");
+				strncpy(alarm, "Unknown fault [Fault code: 10]", sizeof(alarm));
 				break;
 
 			case 51:
 
-				strcpy(alarm, "Over current fault.");
+				strncpy(alarm, "Over current fault.", sizeof(alarm));
 				break;
 
 			case 52:
 
-				strcpy(alarm, "Bus voltage below its under limit.");
+				strncpy(alarm, "Bus voltage below its under limit.", sizeof(alarm));
 				break;
 
 			case 53:
 
-				strcpy(alarm, "Inverter soft start fail.");
+				strncpy(alarm, "Inverter soft start fail.", sizeof(alarm));
 				break;
 
 			case 54:
 
-				strcpy(alarm, "Self test fail.");
+				strncpy(alarm, "Self test fail.", sizeof(alarm));
 				break;
 
 			case 55:
 
-				strcpy(alarm, "Output DC voltage exceeds its upper limit.");
+				strncpy(alarm, "Output DC voltage exceeds its upper limit.", sizeof(alarm));
 				break;
 
 			case 56:
 
-				strcpy(alarm, "Battery open fault.");
+				strncpy(alarm, "Battery open fault.", sizeof(alarm));
 				break;
 
 			case 57:
 
-				strcpy(alarm, "Current sensor fault.");
+				strncpy(alarm, "Current sensor fault.", sizeof(alarm));
 				break;
 
 			case 58:
 
-				strcpy(alarm, "Battery short.");
+				strncpy(alarm, "Battery short.", sizeof(alarm));
 				break;
 
 			case 59:
 
-				strcpy(alarm, "Inverter voltage below its lower limit.");
+				strncpy(alarm, "Inverter voltage below its lower limit.", sizeof(alarm));
 				break;
 
 			default:
@@ -3130,22 +3032,22 @@ static int	voltronic_fault(item_t *item, char *value, const size_t valuelen)
 			{
 			case 'A':
 
-				strcpy(alarm, "L1 inverter negative power out of acceptable range.");
+				strncpy(alarm, "L1 inverter negative power out of acceptable range.", sizeof(alarm));
 				break;
 
 			case 'B':
 
-				strcpy(alarm, "L2 inverter negative power out of acceptable range.");
+				strncpy(alarm, "L2 inverter negative power out of acceptable range.", sizeof(alarm));
 				break;
 
 			case 'C':
 
-				strcpy(alarm, "L3 inverter negative power out of acceptable range.");
+				strncpy(alarm, "L3 inverter negative power out of acceptable range.", sizeof(alarm));
 				break;
 
 			default:
 
-				strcpy(alarm, "Bus voltage not within default setting.");
+				strncpy(alarm, "Bus voltage not within default setting.", sizeof(alarm));
 				break;
 
 			}
@@ -3154,183 +3056,183 @@ static int	voltronic_fault(item_t *item, char *value, const size_t valuelen)
 
 		case 2:
 
-			strcpy(alarm, "Bus voltage over maximum value.");
+			strncpy(alarm, "Bus voltage over maximum value.", sizeof(alarm));
 			break;
 
 		case 3:
 
-			strcpy(alarm, "Bus voltage below minimum value.");
+			strncpy(alarm, "Bus voltage below minimum value.", sizeof(alarm));
 			break;
 
 		case 4:
 
-			strcpy(alarm, "Bus voltage differences out of acceptable range.");
+			strncpy(alarm, "Bus voltage differences out of acceptable range.", sizeof(alarm));
 			break;
 
 		case 5:
 
-			strcpy(alarm, "Bus voltage of slope rate drops too fast.");
+			strncpy(alarm, "Bus voltage of slope rate drops too fast.", sizeof(alarm));
 			break;
 
 		case 6:
 
-			strcpy(alarm, "Over current in PFC input inductor.");
+			strncpy(alarm, "Over current in PFC input inductor.", sizeof(alarm));
 			break;
 
 		case 11:
 
-			strcpy(alarm, "Inverter voltage not within default setting.");
+			strncpy(alarm, "Inverter voltage not within default setting.", sizeof(alarm));
 			break;
 
 		case 12:
 
-			strcpy(alarm, "Inverter voltage over maximum value.");
+			strncpy(alarm, "Inverter voltage over maximum value.", sizeof(alarm));
 			break;
 
 		case 13:
 
-			strcpy(alarm, "Inverter voltage below minimum value.");
+			strncpy(alarm, "Inverter voltage below minimum value.", sizeof(alarm));
 			break;
 
 		case 14:
 
-			strcpy(alarm, "Inverter short-circuited.");
+			strncpy(alarm, "Inverter short-circuited.", sizeof(alarm));
 			break;
 
 		case 15:
 
-			strcpy(alarm, "L2 phase inverter short-circuited.");
+			strncpy(alarm, "L2 phase inverter short-circuited.", sizeof(alarm));
 			break;
 
 		case 16:
 
-			strcpy(alarm, "L3 phase inverter short-circuited.");
+			strncpy(alarm, "L3 phase inverter short-circuited.", sizeof(alarm));
 			break;
 
 		case 17:
 
-			strcpy(alarm, "L1L2 inverter short-circuited.");
+			strncpy(alarm, "L1L2 inverter short-circuited.", sizeof(alarm));
 			break;
 
 		case 18:
 
-			strcpy(alarm, "L2L3 inverter short-circuited.");
+			strncpy(alarm, "L2L3 inverter short-circuited.", sizeof(alarm));
 			break;
 
 		case 19:
 
-			strcpy(alarm, "L3L1 inverter short-circuited.");
+			strncpy(alarm, "L3L1 inverter short-circuited.", sizeof(alarm));
 			break;
 
 		case 21:
 
-			strcpy(alarm, "Battery SCR short-circuited.");
+			strncpy(alarm, "Battery SCR short-circuited.", sizeof(alarm));
 			break;
 
 		case 22:
 
-			strcpy(alarm, "Line SCR short-circuited.");
+			strncpy(alarm, "Line SCR short-circuited.", sizeof(alarm));
 			break;
 
 		case 23:
 
-			strcpy(alarm, "Inverter relay open fault.");
+			strncpy(alarm, "Inverter relay open fault.", sizeof(alarm));
 			break;
 
 		case 24:
 
-			strcpy(alarm, "Inverter relay short-circuited.");
+			strncpy(alarm, "Inverter relay short-circuited.", sizeof(alarm));
 			break;
 
 		case 25:
 
-			strcpy(alarm, "Input and output wires oppositely connected.");
+			strncpy(alarm, "Input and output wires oppositely connected.", sizeof(alarm));
 			break;
 
 		case 26:
 
-			strcpy(alarm, "Battery oppositely connected.");
+			strncpy(alarm, "Battery oppositely connected.", sizeof(alarm));
 			break;
 
 		case 27:
 
-			strcpy(alarm, "Battery voltage is too high.");
+			strncpy(alarm, "Battery voltage is too high.", sizeof(alarm));
 			break;
 
 		case 28:
 
-			strcpy(alarm, "Battery voltage too low.");
+			strncpy(alarm, "Battery voltage too low.", sizeof(alarm));
 			break;
 
 		case 29:
 
-			strcpy(alarm, "Failure for battery fuse being open-circuited.");
+			strncpy(alarm, "Failure for battery fuse being open-circuited.", sizeof(alarm));
 			break;
 
 		case 31:
 
-			strcpy(alarm, "CAN-bus communication fault.");
+			strncpy(alarm, "CAN-bus communication fault.", sizeof(alarm));
 			break;
 
 		case 32:
 
-			strcpy(alarm, "Host signal circuit fault.");
+			strncpy(alarm, "Host signal circuit fault.", sizeof(alarm));
 			break;
 
 		case 33:
 
-			strcpy(alarm, "Synchronous signal circuit fault.");
+			strncpy(alarm, "Synchronous signal circuit fault.", sizeof(alarm));
 			break;
 
 		case 34:
 
-			strcpy(alarm, "Synchronous pulse signal circuit fault.");
+			strncpy(alarm, "Synchronous pulse signal circuit fault.", sizeof(alarm));
 			break;
 
 		case 35:
 
-			strcpy(alarm, "Parallel cable disconnected.");
+			strncpy(alarm, "Parallel cable disconnected.", sizeof(alarm));
 			break;
 
 		case 36:
 
-			strcpy(alarm, "Load unbalanced.");
+			strncpy(alarm, "Load unbalanced.", sizeof(alarm));
 			break;
 
 		case 41:
 
-			strcpy(alarm, "Over temperature fault.");
+			strncpy(alarm, "Over temperature fault.", sizeof(alarm));
 			break;
 
 		case 42:
 
-			strcpy(alarm, "Communication failure between CPUs in control board.");
+			strncpy(alarm, "Communication failure between CPUs in control board.", sizeof(alarm));
 			break;
 
 		case 43:
 
-			strcpy(alarm, "Overload fault.");
+			strncpy(alarm, "Overload fault.", sizeof(alarm));
 			update_status("OVER");
 			break;
 
 		case 44:
 
-			strcpy(alarm, "Fan failure.");
+			strncpy(alarm, "Fan failure.", sizeof(alarm));
 			break;
 
 		case 45:
 
-			strcpy(alarm, "Charger failure.");
+			strncpy(alarm, "Charger failure.", sizeof(alarm));
 			break;
 
 		case 46:
 
-			strcpy(alarm, "Model fault.");
+			strncpy(alarm, "Model fault.", sizeof(alarm));
 			break;
 
 		case 47:
 
-			strcpy(alarm, "MCU communication fault.");
+			strncpy(alarm, "MCU communication fault.", sizeof(alarm));
 			break;
 
 		default:
@@ -3342,19 +3244,7 @@ static int	voltronic_fault(item_t *item, char *value, const size_t valuelen)
 
 	}
 
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic push
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_SECURITY
-#pragma GCC diagnostic ignored "-Wformat-security"
-#endif
-	snprintf(value, valuelen, item->dfl, alarm);
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic pop
-#endif
+	snprintf_dynamic(value, valuelen, item->dfl, "%s", alarm);
 	upslogx(LOG_INFO, "Fault found: %s", alarm);
 
 	item->qxflags |= QX_FLAG_SKIP;
@@ -3365,7 +3255,7 @@ static int	voltronic_fault(item_t *item, char *value, const size_t valuelen)
 /* Warnings reported by the UPS */
 static int	voltronic_warning(item_t *item, char *value, const size_t valuelen)
 {
-	char	warn[SMALLBUF] = "", unk[SMALLBUF] = "", bitwarns[SMALLBUF] = "", warns[4096] = "";
+	char	warn[SMALLBUF] = "", unk[SMALLBUF] = "", bitwarns[4096] = "", warns[4096] = "";
 	int	i;
 
 	if (strspn(item->value, "01") != strlen(item->value)) {
@@ -3390,300 +3280,300 @@ static int	voltronic_warning(item_t *item, char *value, const size_t valuelen)
 			{
 			case 0:
 
-				strcpy(warn, "Battery disconnected.");
+				strncpy(warn, "Battery disconnected.", sizeof(warn));
 				break;
 
 			case 1:
 
-				strcpy(warn, "Neutral not connected.");
+				strncpy(warn, "Neutral not connected.", sizeof(warn));
 				break;
 
 			case 2:
 
-				strcpy(warn, "Site fault.");
+				strncpy(warn, "Site fault.", sizeof(warn));
 				break;
 
 			case 3:
 
-				strcpy(warn, "Phase sequence incorrect.");
+				strncpy(warn, "Phase sequence incorrect.", sizeof(warn));
 				break;
 
 			case 4:
 
-				strcpy(warn, "Phase sequence incorrect in bypass.");
+				strncpy(warn, "Phase sequence incorrect in bypass.", sizeof(warn));
 				break;
 
 			case 5:
 
-				strcpy(warn, "Input frequency unstable in bypass.");
+				strncpy(warn, "Input frequency unstable in bypass.", sizeof(warn));
 				break;
 
 			case 6:
 
-				strcpy(warn, "Battery overcharged.");
+				strncpy(warn, "Battery overcharged.", sizeof(warn));
 				break;
 
 			case 7:
 
-				strcpy(warn, "Low battery.");
+				strncpy(warn, "Low battery.", sizeof(warn));
 				update_status("LB");
 				break;
 
 			case 8:
 
-				strcpy(warn, "Overload alarm.");
+				strncpy(warn, "Overload alarm.", sizeof(warn));
 				update_status("OVER");
 				break;
 
 			case 9:
 
-				strcpy(warn, "Fan alarm.");
+				strncpy(warn, "Fan alarm.", sizeof(warn));
 				break;
 
 			case 10:
 
-				strcpy(warn, "EPO enabled.");
+				strncpy(warn, "EPO enabled.", sizeof(warn));
 				break;
 
 			case 11:
 
-				strcpy(warn, "Unable to turn on UPS.");
+				strncpy(warn, "Unable to turn on UPS.", sizeof(warn));
 				break;
 
 			case 12:
 
-				strcpy(warn, "Over temperature alarm.");
+				strncpy(warn, "Over temperature alarm.", sizeof(warn));
 				break;
 
 			case 13:
 
-				strcpy(warn, "Charger alarm.");
+				strncpy(warn, "Charger alarm.", sizeof(warn));
 				break;
 
 			case 14:
 
-				strcpy(warn, "Remote auto shutdown.");
+				strncpy(warn, "Remote auto shutdown.", sizeof(warn));
 				break;
 
 			case 15:
 
-				strcpy(warn, "L1 input fuse not working.");
+				strncpy(warn, "L1 input fuse not working.", sizeof(warn));
 				break;
 
 			case 16:
 
-				strcpy(warn, "L2 input fuse not working.");
+				strncpy(warn, "L2 input fuse not working.", sizeof(warn));
 				break;
 
 			case 17:
 
-				strcpy(warn, "L3 input fuse not working.");
+				strncpy(warn, "L3 input fuse not working.", sizeof(warn));
 				break;
 
 			case 18:
 
-				strcpy(warn, "Positive PFC abnormal in L1.");
+				strncpy(warn, "Positive PFC abnormal in L1.", sizeof(warn));
 				break;
 
 			case 19:
 
-				strcpy(warn, "Negative PFC abnormal in L1.");
+				strncpy(warn, "Negative PFC abnormal in L1.", sizeof(warn));
 				break;
 
 			case 20:
 
-				strcpy(warn, "Positive PFC abnormal in L2.");
+				strncpy(warn, "Positive PFC abnormal in L2.", sizeof(warn));
 				break;
 
 			case 21:
 
-				strcpy(warn, "Negative PFC abnormal in L2.");
+				strncpy(warn, "Negative PFC abnormal in L2.", sizeof(warn));
 				break;
 
 			case 22:
 
-				strcpy(warn, "Positive PFC abnormal in L3.");
+				strncpy(warn, "Positive PFC abnormal in L3.", sizeof(warn));
 				break;
 
 			case 23:
 
-				strcpy(warn, "Negative PFC abnormal in L3.");
+				strncpy(warn, "Negative PFC abnormal in L3.", sizeof(warn));
 				break;
 
 			case 24:
 
-				strcpy(warn, "Abnormal in CAN-bus communication.");
+				strncpy(warn, "Abnormal in CAN-bus communication.", sizeof(warn));
 				break;
 
 			case 25:
 
-				strcpy(warn, "Abnormal in synchronous signal circuit.");
+				strncpy(warn, "Abnormal in synchronous signal circuit.", sizeof(warn));
 				break;
 
 			case 26:
 
-				strcpy(warn, "Abnormal in synchronous pulse signal circuit.");
+				strncpy(warn, "Abnormal in synchronous pulse signal circuit.", sizeof(warn));
 				break;
 
 			case 27:
 
-				strcpy(warn, "Abnormal in host signal circuit.");
+				strncpy(warn, "Abnormal in host signal circuit.", sizeof(warn));
 				break;
 
 			case 28:
 
-				strcpy(warn, "Male connector of parallel cable not connected well.");
+				strncpy(warn, "Male connector of parallel cable not connected well.", sizeof(warn));
 				break;
 
 			case 29:
 
-				strcpy(warn, "Female connector of parallel cable not connected well.");
+				strncpy(warn, "Female connector of parallel cable not connected well.", sizeof(warn));
 				break;
 
 			case 30:
 
-				strcpy(warn, "Parallel cable not connected well.");
+				strncpy(warn, "Parallel cable not connected well.", sizeof(warn));
 				break;
 
 			case 31:
 
-				strcpy(warn, "Battery connection not consistent in parallel systems.");
+				strncpy(warn, "Battery connection not consistent in parallel systems.", sizeof(warn));
 				break;
 
 			case 32:
 
-				strcpy(warn, "AC connection not consistent in parallel systems.");
+				strncpy(warn, "AC connection not consistent in parallel systems.", sizeof(warn));
 				break;
 
 			case 33:
 
-				strcpy(warn, "Bypass connection not consistent in parallel systems.");
+				strncpy(warn, "Bypass connection not consistent in parallel systems.", sizeof(warn));
 				break;
 
 			case 34:
 
-				strcpy(warn, "UPS model types not consistent in parallel systems.");
+				strncpy(warn, "UPS model types not consistent in parallel systems.", sizeof(warn));
 				break;
 
 			case 35:
 
-				strcpy(warn, "Capacity of UPSes not consistent in parallel systems.");
+				strncpy(warn, "Capacity of UPSes not consistent in parallel systems.", sizeof(warn));
 				break;
 
 			case 36:
 
-				strcpy(warn, "Auto restart setting not consistent in parallel systems.");
+				strncpy(warn, "Auto restart setting not consistent in parallel systems.", sizeof(warn));
 				break;
 
 			case 37:
 
-				strcpy(warn, "Battery cell over charge.");
+				strncpy(warn, "Battery cell over charge.", sizeof(warn));
 				break;
 
 			case 38:
 
-				strcpy(warn, "Battery protection setting not consistent in parallel systems.");
+				strncpy(warn, "Battery protection setting not consistent in parallel systems.", sizeof(warn));
 				break;
 
 			case 39:
 
-				strcpy(warn, "Battery detection setting not consistent in parallel systems.");
+				strncpy(warn, "Battery detection setting not consistent in parallel systems.", sizeof(warn));
 				break;
 
 			case 40:
 
-				strcpy(warn, "Bypass not allowed setting not consistent in parallel systems.");
+				strncpy(warn, "Bypass not allowed setting not consistent in parallel systems.", sizeof(warn));
 				break;
 
 			case 41:
 
-				strcpy(warn, "Converter setting not consistent in parallel systems.");
+				strncpy(warn, "Converter setting not consistent in parallel systems.", sizeof(warn));
 				break;
 
 			case 42:
 
-				strcpy(warn, "High loss point for frequency in bypass mode not consistent in parallel systems.");
+				strncpy(warn, "High loss point for frequency in bypass mode not consistent in parallel systems.", sizeof(warn));
 				break;
 
 			case 43:
 
-				strcpy(warn, "Low loss point for frequency in bypass mode not consistent in parallel systems.");
+				strncpy(warn, "Low loss point for frequency in bypass mode not consistent in parallel systems.", sizeof(warn));
 				break;
 
 			case 44:
 
-				strcpy(warn, "High loss point for voltage in bypass mode not consistent in parallel systems.");
+				strncpy(warn, "High loss point for voltage in bypass mode not consistent in parallel systems.", sizeof(warn));
 				break;
 
 			case 45:
 
-				strcpy(warn, "Low loss point for voltage in bypass mode not consistent in parallel systems.");
+				strncpy(warn, "Low loss point for voltage in bypass mode not consistent in parallel systems.", sizeof(warn));
 				break;
 
 			case 46:
 
-				strcpy(warn, "High loss point for frequency in AC mode not consistent in parallel systems.");
+				strncpy(warn, "High loss point for frequency in AC mode not consistent in parallel systems.", sizeof(warn));
 				break;
 
 			case 47:
 
-				strcpy(warn, "Low loss point for frequency in AC mode not consistent in parallel systems.");
+				strncpy(warn, "Low loss point for frequency in AC mode not consistent in parallel systems.", sizeof(warn));
 				break;
 
 			case 48:
 
-				strcpy(warn, "High loss point for voltage in AC mode not consistent in parallel systems.");
+				strncpy(warn, "High loss point for voltage in AC mode not consistent in parallel systems.", sizeof(warn));
 				break;
 
 			case 49:
 
-				strcpy(warn, "Low loss point for voltage in AC mode not consistent in parallel systems.");
+				strncpy(warn, "Low loss point for voltage in AC mode not consistent in parallel systems.", sizeof(warn));
 				break;
 
 			case 50:
 
-				strcpy(warn, "Warning for locking in bypass mode after 3 consecutive overloads within 30 min.");
+				strncpy(warn, "Warning for locking in bypass mode after 3 consecutive overloads within 30 min.", sizeof(warn));
 				break;
 
 			case 51:
 
-				strcpy(warn, "Warning for three-phase AC input current unbalance.");
+				strncpy(warn, "Warning for three-phase AC input current unbalance.", sizeof(warn));
 				break;
 
 			case 52:
 
-				strcpy(warn, "Warning for a three-phase input current unbalance detected in battery mode.");
+				strncpy(warn, "Warning for a three-phase input current unbalance detected in battery mode.", sizeof(warn));
 				break;
 
 			case 53:
 
-				strcpy(warn, "Warning for Inverter inter-current unbalance.");
+				strncpy(warn, "Warning for Inverter inter-current unbalance.", sizeof(warn));
 				break;
 
 			case 54:
 
-				strcpy(warn, "Programmable outlets cut off pre-alarm.");
+				strncpy(warn, "Programmable outlets cut off pre-alarm.", sizeof(warn));
 				break;
 
 			case 55:
 
-				strcpy(warn, "Warning for Battery replace.");
+				strncpy(warn, "Warning for Battery replace.", sizeof(warn));
 				update_status("RB");
 				break;
 
 			case 56:
 
-				strcpy(warn, "Abnormal warning on input phase angle.");
+				strncpy(warn, "Abnormal warning on input phase angle.", sizeof(warn));
 				break;
 
 			case 57:
 
-				strcpy(warn, "Warning!! Cover of maintain switch is open.");
+				strncpy(warn, "Warning!! Cover of maintain switch is open.", sizeof(warn));
 				break;
 
 			case 61:
 
-				strcpy(warn, "EEPROM operation error.");
+				strncpy(warn, "EEPROM operation error.", sizeof(warn));
 				break;
 
 			default:
@@ -3745,7 +3635,7 @@ static int	voltronic_warning(item_t *item, char *value, const size_t valuelen)
 
 		/* Removing leading comma from unk */
 		snprintf(warns, sizeof(warns), "Unknown warnings [bit:%s]", unk+1);
-		strcpy(bitwarns, warns);
+		strncpy(bitwarns, warns, sizeof(bitwarns));
 
 	} else {
 
@@ -3771,13 +3661,28 @@ static int	voltronic_warning(item_t *item, char *value, const size_t valuelen)
 /* Working mode reported by the UPS */
 static int	voltronic_mode(item_t *item, char *value, const size_t valuelen)
 {
-	char	*status = NULL, *alarm = NULL;
+	char	*status = NULL, *alarm = NULL, *buzzword = NULL;
+
+	if (nut_debug_level > 3) {
+		char	buf[SMALLBUF];
+		size_t	buflen;
+
+		/* Just in case item->value is somehow not NUL-terminated */
+		memset(buf, 0, sizeof(buf));
+		buflen = snprintf(buf, sizeof(buf), "%s", item->value);
+		if (buflen > 0 && buf[buflen - 1] == '\n')
+			buf[buflen - 1] = '\0';
+		upsdebugx(4, "%s: entering, item->info_type='%s', full item->value='%s'%s",
+			__func__, NUT_STRARG(item->info_type), buf,
+			(buflen + 3 > sizeof(buf) ? " (truncated)" : "")
+			);
+	}
 
 	switch (item->value[0])
 	{
 	case 'P':
 
-		alarm = "UPS is going ON";
+		alarm = "UPS is going ON.";
 		break;
 
 	case 'S':
@@ -3812,12 +3717,23 @@ static int	voltronic_mode(item_t *item, char *value, const size_t valuelen)
 
 	case 'E':
 
-		alarm = "UPS is in ECO Mode.";
+		/* From man page: When input voltage/frequency are within acceptable
+		 * range, the UPS will bypass voltage to output for energy saving.
+		 * PFC and INVERTER are still active at this mode. */
+
+		/* FIXME: Any char for advanced ECO mode? (PFC and INVERTER are off, the UPS will bypass voltage to output for energy saving)*/
+		buzzword = "vendor:voltronic:ECO-inverter-on";
+		upsdebugx(2, "%s: UPS is in ECO Mode", __func__);
 		break;
 
 	case 'C':
 
-		alarm = "UPS is in Converter Mode.";
+		/* From man page: When input frequency is within 40 Hz to 70 Hz,
+		 * the UPS can be set at a constant output frequency, 50 Hz or 60 Hz.
+		 * The UPS will still charge battery under this mode. */
+
+		buzzword = "vendor:voltronic:freq-converter-on";
+		upsdebugx(2, "%s: UPS is in Converter Mode", __func__);
 		break;
 
 	case 'D':
@@ -3833,23 +3749,17 @@ static int	voltronic_mode(item_t *item, char *value, const size_t valuelen)
 
 	}
 
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic push
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_SECURITY
-#pragma GCC diagnostic ignored "-Wformat-security"
-#endif
 	if (alarm && !strcasecmp(item->info_type, "ups.alarm")) {
-		snprintf(value, valuelen, item->dfl, alarm);
+		snprintf_dynamic(value, valuelen, item->dfl, "%s", alarm);
 	} else if (status && !strcasecmp(item->info_type, "ups.status")) {
-		snprintf(value, valuelen, item->dfl, status);
+		snprintf_dynamic(value, valuelen, item->dfl, "%s", status);
 	}
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic pop
-#endif
+
+	if (buzzword)
+		buzzmode_set(buzzword);
+
+	upsdebugx(4, "%s: done, item->value[0]='%c' determined status='%s' alarm='%s' buzzword='%s'",
+		__func__, item->value[0], NUT_STRARG(status), NUT_STRARG(alarm), NUT_STRARG(buzzword));
 
 	return 0;
 }
@@ -4045,19 +3955,7 @@ static int	voltronic_output_powerfactor(item_t *item, char *value, const size_t 
 	/* UPS report a value expressed in % so -> output.powerfactor*100 e.g. opf = 0,8 -> ups = 80 */
 	opf = strtod(item->value, NULL) * 0.01;
 
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic push
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_SECURITY
-#pragma GCC diagnostic ignored "-Wformat-security"
-#endif
-	snprintf(value, valuelen, item->dfl, opf);
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic pop
-#endif
+	snprintf_dynamic(value, valuelen, item->dfl, "%f", opf);
 
 	return 0;
 }
@@ -4071,19 +3969,7 @@ static int	voltronic_serial_numb(item_t *item, char *value, const size_t valuele
 		return -1;
 	}
 
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic push
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_SECURITY
-#pragma GCC diagnostic ignored "-Wformat-security"
-#endif
-	snprintf(value, valuelen, item->dfl, item->value);
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic pop
-#endif
+	snprintf_dynamic(value, valuelen, item->dfl, "%s", item->value);
 
 	return 0;
 }
@@ -4117,26 +4003,14 @@ static int	voltronic_outlet(item_t *item, char *value, const size_t valuelen)
 
 	}
 
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic push
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_SECURITY
-#pragma GCC diagnostic ignored "-Wformat-security"
-#endif
 	if (strstr(item->info_type, "switchable")) {
-		snprintf(value, valuelen, item->dfl, switchable);
+		snprintf_dynamic(value, valuelen, item->dfl, "%s", switchable);
 	} else if (strstr(item->info_type, "status")) {
-		snprintf(value, valuelen, item->dfl, status);
+		snprintf_dynamic(value, valuelen, item->dfl, "%s", status);
 	} else {
 		/* Don't know what happened */
 		return -1;
 	}
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic pop
-#endif
 
 	/* Unskip outlet.n.delay.shutdown */
 	snprintf(buf, sizeof(buf), "outlet.%c.delay.shutdown", number);
@@ -4190,19 +4064,7 @@ static int	voltronic_outlet_delay(item_t *item, char *value, const size_t valuel
 	/* UPS reports minutes, NUT expects seconds */
 	val = strtod(item->value, NULL) * 60;
 
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic push
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_SECURITY
-#pragma GCC diagnostic ignored "-Wformat-security"
-#endif
-	snprintf(value, valuelen, item->dfl, val);
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic pop
-#endif
+	snprintf_dynamic(value, valuelen, item->dfl, "%f", val);
 
 	/* Unskip outlet.n.delay.shutdown setvar */
 	snprintf(buf, sizeof(buf), "outlet.%c.delay.shutdown", number);
@@ -4232,19 +4094,7 @@ static int	voltronic_outlet_delay_set(item_t *item, char *value, const size_t va
 	/* From seconds to minute */
 	delay = delay / 60;
 
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic push
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_SECURITY
-#pragma GCC diagnostic ignored "-Wformat-security"
-#endif
-	snprintf(value, valuelen, item->command, (int)delay);
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic pop
-#endif
+	snprintf_dynamic(value, valuelen, item->command, "%d", (int)delay);
 
 	return 0;
 }
@@ -4268,19 +4118,7 @@ static int	voltronic_p31b(item_t *item, char *value, const size_t valuelen)
 		return -1;
 	}
 
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic push
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_SECURITY
-#pragma GCC diagnostic ignored "-Wformat-security"
-#endif
-	snprintf(value, valuelen, item->dfl, item->info_rw[(size_t)val].value);
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic pop
-#endif
+	snprintf_dynamic(value, valuelen, item->dfl, "%s", item->info_rw[(size_t)val].value);
 
 	return 0;
 }
@@ -4330,19 +4168,7 @@ static int	voltronic_p31g(item_t *item, char *value, const size_t valuelen)
 		return -1;
 	}
 
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic push
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_SECURITY
-#pragma GCC diagnostic ignored "-Wformat-security"
-#endif
-	snprintf(value, valuelen, item->dfl, item->info_rw[(size_t)val].value);
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic pop
-#endif
+	snprintf_dynamic(value, valuelen, item->dfl, "%s", item->info_rw[(size_t)val].value);
 
 	work_range_type = val;
 
@@ -4421,19 +4247,7 @@ static int	voltronic_phase(item_t *item, char *value, const size_t valuelen)
 		return -1;
 	}
 
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic push
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-#ifdef HAVE_PRAGMA_GCC_DIAGNOSTIC_IGNORED_FORMAT_SECURITY
-#pragma GCC diagnostic ignored "-Wformat-security"
-#endif
-	snprintf(value, valuelen, item->dfl, (int)angle);
-#ifdef HAVE_PRAGMAS_FOR_GCC_DIAGNOSTIC_IGNORED_FORMAT_NONLITERAL
-#pragma GCC diagnostic pop
-#endif
+	snprintf_dynamic(value, valuelen, item->dfl, "%d", (int)angle);
 
 	return 0;
 }
